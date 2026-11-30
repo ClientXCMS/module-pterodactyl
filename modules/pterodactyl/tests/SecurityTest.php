@@ -244,16 +244,96 @@ class SecurityTest extends TestCase
     {
         // an account without ClientXCMS external id (created by hand / by an older version) holding one of the customer's services
         $customer = Customer::factory()->create();
+        $account = $this->addPanelUser($customer->email);
         $this->makeService($customer);
-        $account = $this->panelUserByEmail($customer->email);
-        $this->assertNull($account['external_id']);
 
         $result = (new PterodactylServerType)->createAccount($this->pendingService($customer));
 
         $this->assertTrue($result->success, (string) $result->message);
         $this->assertCount(0, $this->panelCalls('POST', '#^application/users$#'));
-        $this->assertCount(0, $this->panelCalls('PATCH', '#^application/users/#'));
         $this->assertSame($account['id'], $this->panelCalls('POST', '#^application/servers$#')[0]['body']['user']);
+        // the proven link is recorded on the account, without touching its password
+        $patch = $this->panelCalls('PATCH', "#^application/users/{$account['id']}$#");
+        $this->assertCount(1, $patch);
+        $this->assertSame('CLIENTXCMS-'.str_pad($customer->id, 5), $patch[0]['body']['external_id']);
+        $this->assertArrayNotHasKey('password', $patch[0]['body']);
+    }
+
+    public function test_an_account_linked_through_a_server_stays_usable_after_the_servers_are_deleted(): void
+    {
+        $customer = Customer::factory()->create();
+        $account = $this->addPanelUser($customer->email);   // adopted by an older version: no external id
+        [$service] = $this->makeService($customer);
+        // any use of the service proves the link and records it
+        $this->actingAs($customer, 'web')->post("/pterodactyl/power/{$service->id}/start")
+            ->assertSessionHas('success', __('client.alerts.power_success'));
+        $this->panelServers = [];
+
+        $result = (new PterodactylServerType)->createAccount($this->pendingService($customer));
+
+        $this->assertTrue($result->success, (string) $result->message);
+        $this->assertCount(0, $this->panelCalls('POST', '#^application/users$#'));
+        $this->assertSame($account['id'], $this->panelCalls('POST', '#^application/servers$#')[0]['body']['user']);
+    }
+
+    public function test_a_proven_account_keeps_an_external_id_set_by_someone_else(): void
+    {
+        $customer = Customer::factory()->create();
+        $account = $this->addPanelUser($customer->email, 'OTHER-SYSTEM-7');
+        $this->makeService($customer);
+
+        $result = (new PterodactylServerType)->createAccount($this->pendingService($customer));
+
+        $this->assertTrue($result->success, (string) $result->message);
+        $this->assertCount(0, $this->panelCalls('PATCH', '#^application/users/#'));
+        $this->assertSame('OTHER-SYSTEM-7', $this->panelUsers[$account['id']]['external_id']);
+    }
+
+    // ------------------------------------------------------------------ import
+
+    public function test_import_keeps_the_server_owner_that_has_the_customer_email(): void
+    {
+        // a server created by hand on the panel, for an account created by hand with the customer's e-mail
+        $customer = Customer::factory()->create();
+        $account = $this->addPanelUser($customer->email);
+        $panelServer = $this->addPanelServer($account['id']);
+        $service = $this->pendingService($customer);
+
+        $result = (new \App\Modules\Pterodactyl\ImportServicePterodactyl)->import($service, ['pterodactylserver_id' => $panelServer['id']]);
+
+        $this->assertTrue($result->success, (string) $result->message);
+        $details = $this->panelCalls('PATCH', "#^application/servers/{$panelServer['id']}/details$#");
+        $this->assertSame($account['id'], $details[0]['body']['user']);
+        $this->assertSame((string) $service->id, $details[0]['body']['external_id']);
+        $this->assertSame('CLIENTXCMS-'.str_pad($customer->id, 5), $this->panelUsers[$account['id']]['external_id']);
+        $this->assertCount(0, $this->panelCalls('POST', '#^application/users$#'));
+    }
+
+    public function test_import_reports_an_error_instead_of_taking_over_an_account_that_only_shares_the_email(): void
+    {
+        $victim = $this->addPanelUser(self::OTHER_EMAIL);
+        $panelServer = $this->addPanelServer($this->addPanelUser('owner@example.org')['id']);
+        $customer = Customer::factory()->create(['email' => self::OTHER_EMAIL]);
+        $service = $this->pendingService($customer);
+
+        $result = (new \App\Modules\Pterodactyl\ImportServicePterodactyl)->import($service, ['pterodactylserver_id' => $panelServer['id']]);
+
+        $this->assertFalse($result->success);
+        $this->assertStringContainsString('not created by ClientXCMS for this customer', (string) $result->message);
+        $this->assertNoPanelWrite();
+        $this->assertSame($victim, $this->panelUsers[$victim['id']]);
+    }
+
+    public function test_import_does_not_hand_a_panel_administrator_account_to_a_customer(): void
+    {
+        $admin = $this->addPanelUser(self::OTHER_EMAIL, null, true);
+        $panelServer = $this->addPanelServer($admin['id']);
+        $customer = Customer::factory()->create(['email' => self::OTHER_EMAIL]);
+
+        $result = (new \App\Modules\Pterodactyl\ImportServicePterodactyl)->import($this->pendingService($customer), ['pterodactylserver_id' => $panelServer['id']]);
+
+        $this->assertFalse($result->success);
+        $this->assertNoPanelWrite();
     }
 
     // ------------------------------------------------------------------ fixtures
@@ -307,7 +387,8 @@ class SecurityTest extends TestCase
     private function makeService(Customer $owner, array $eggs = ['5---------1'], array $serverOverrides = [], string $status = 'active'): array
     {
         $product = $this->product($eggs);
-        $account = $this->panelUserByEmail($owner->email) ?? $this->addPanelUser($owner->email);
+        // the panel account ClientXCMS created for the customer, unless the test created another one before
+        $account = $this->panelUserByEmail($owner->email) ?? $this->addPanelUser($owner->email, 'CLIENTXCMS-'.str_pad($owner->id, 5));
         $service = Service::factory()->create([
             'customer_id' => $owner->id, 'type' => 'pterodactyl', 'product_id' => $product->id,
             'server_id' => $this->panel()->id, 'status' => $status, 'name' => 'Server of '.$owner->id,
@@ -428,10 +509,20 @@ class SecurityTest extends TestCase
 
             return Http::response(['object' => 'user', 'attributes' => $user], 201);
         }
-        if (preg_match('#^users/external/#', $path)) {
+        if (preg_match('#^users/external/(.+)$#', $path, $m)) {
+            foreach ($this->panelUsers as $user) {
+                if ((string) $user['external_id'] === $m[1]) {
+                    return Http::response(['object' => 'user', 'attributes' => $user]);
+                }
+            }
+
             return $this->notFound();
         }
         if (preg_match('#^users/(\d+)$#', $path, $m) && isset($this->panelUsers[$m[1]])) {
+            if ($method === 'PATCH') {
+                $this->panelUsers[$m[1]] = array_replace($this->panelUsers[$m[1]], array_intersect_key($body, ['email' => 1, 'username' => 1, 'first_name' => 1, 'last_name' => 1, 'external_id' => 1]));
+            }
+
             return Http::response(['object' => 'user', 'attributes' => $this->panelUsers[$m[1]]]);
         }
         if ($method === 'GET' && preg_match('#^nests/(\d+)/eggs/(\d+)$#', $path, $m)) {

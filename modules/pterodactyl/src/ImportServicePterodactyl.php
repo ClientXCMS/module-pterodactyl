@@ -11,6 +11,7 @@ namespace App\Modules\Pterodactyl;
 
 use App\DTO\Provisioning\ServiceStateChangeDTO;
 use App\Exceptions\ExternalApiException;
+use App\Exceptions\ServiceDeliveryException;
 use App\Models\Provisioning\Service;
 use App\Modules\Pterodactyl\DTO\PterodactylAccountDTO;
 use App\Modules\Pterodactyl\DTO\PterodactylServerDTO;
@@ -29,7 +30,7 @@ class ImportServicePterodactyl implements \App\Contracts\Provisioning\ImportServ
             }
             $serverId = $data['pterodactylserver_id'];
             $serverData = PterodactylServerDTO::getServerFromId($server, $serverId);
-            $user = PterodactylAccountDTO::getUserAccount($service->customer, $server, $service);
+            $user = $this->importAccount($service, $serverData);
             $details = [
                 'external_id' => (string) $service->id,
                 'name' => $serverData->attributes->name,
@@ -45,9 +46,33 @@ class ImportServicePterodactyl implements \App\Contracts\Provisioning\ImportServ
             }
 
             return new ServiceStateChangeDTO($service, true, 'Service imported successfully');
-        } catch (ExternalApiException $e) {
-            return new ServiceStateChangeDTO($service, false, $e->getTraceAsString());
+        } catch (ExternalApiException|ServiceDeliveryException $e) {
+            return new ServiceStateChangeDTO($service, false, $e->getMessage());
         }
+    }
+
+    /**
+     * The panel account that will own the imported server. When the server already belongs to an
+     * account with the customer's e-mail address, that account is kept (the staff member chose this
+     * server for this customer) and linked to the customer with its external ID. Otherwise the server
+     * moves to the customer's own account, found or created with the usual ownership rules.
+     */
+    private function importAccount(Service $service, PterodactylServerDTO $serverData): PterodactylAccountDTO
+    {
+        $server = $service->server;
+        $customer = $service->customer;
+        $owner = Http::callApi($server, PterodactylAccountDTO::ENDPOINT.'/'.(int) $serverData->attributes->user);
+        if ($owner->successful()) {
+            $account = new PterodactylAccountDTO($owner->toJson()->attributes);
+            // never hand a panel administrator account to a customer
+            if (empty($owner->toJson()->attributes->root_admin) && strtolower(trim($account->email)) === strtolower(trim($customer->email))) {
+                $account->linkToCustomer($customer, $server);
+
+                return $account;
+            }
+        }
+
+        return PterodactylAccountDTO::getUserAccount($customer, $server, $service);
     }
 
     public function validate(): array
