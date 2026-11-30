@@ -429,6 +429,12 @@ class PterodactylServerDTO
             }
         }
 
+        // Only an egg sold with the product may be installed; reinstalling the server's current egg stays allowed.
+        $currentEggId = $this->attributes->egg ?? ($this->attributes->container->egg_id ?? null);
+        if ($nestId === null && (string) $eggId !== (string) $currentEggId) {
+            throw new ExternalApiException(__('pterodactyl::panel.egg_not_allowed'));
+        }
+
         $serverApi = Http::callApi($server, 'servers/' . $this->id, [], 'GET', true, 'application');
         $serverData = $serverApi->toJson()->attributes ?? null;
 
