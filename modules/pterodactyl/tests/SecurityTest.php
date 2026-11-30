@@ -156,6 +156,16 @@ class SecurityTest extends TestCase
         $this->assertNoPanelWrite();
     }
 
+    public function test_a_staff_member_logged_in_as_the_customer_can_power_without_the_staff_permission(): void
+    {
+        $owner = Customer::factory()->create();
+        [$service] = $this->makeService($owner);
+
+        $this->actingAs($this->staff([]), 'admin')->actingAs($owner, 'web')->post("/pterodactyl/power/{$service->id}/start")
+            ->assertSessionHas('success', __('client.alerts.power_success'));
+        $this->assertCount(1, $this->panelCalls('POST', '#^client/servers/[^/]+/power$#'));
+    }
+
     public function test_a_staff_member_with_the_manage_services_permission_can_power(): void
     {
         [$service] = $this->makeService(Customer::factory()->create());

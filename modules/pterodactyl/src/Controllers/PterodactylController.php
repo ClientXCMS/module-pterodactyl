@@ -16,22 +16,20 @@ use App\Modules\Pterodactyl\DTO\PterodactylServerDTO;
 class PterodactylController extends \App\Http\Controllers\Controller
 {
     /**
-     * A customer needs the service permission; a staff member needs the permission the core
-     * requires to manage services.
+     * A customer needs the service permission (this also covers a staff member logged in as the
+     * customer); otherwise a staff member needs the permission the core requires to manage services.
      */
     private function ensureCanManage(Service $service, string $customerPermission): void
     {
+        if (auth('web')->check() && auth('web')->user()->hasServicePermission($service, $customerPermission)) {
+            return;
+        }
         if (auth('admin')->check()) {
             staff_aborts_permission(Permission::MANAGE_SERVICES);
 
             return;
         }
-        if (auth('web')->guest()) {
-            abort(404);
-        }
-        if (! auth('web')->user()->hasServicePermission($service, $customerPermission)) {
-            abort(404);
-        }
+        abort(404);
     }
 
     public function changeEgg(Service $service)
