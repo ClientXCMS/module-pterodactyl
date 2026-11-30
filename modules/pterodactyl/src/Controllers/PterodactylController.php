@@ -38,6 +38,11 @@ class PterodactylController extends \App\Http\Controllers\Controller
     {
         $this->ensureCanManage($service, 'pterodactyl.changeegg');
         abort_if($service->type != 'pterodactyl', 404);
+        if (! $service->isActivated()) {
+            \Session::flash('error', __('client.alerts.service_suspended'));
+
+            return redirect()->route('front.services.show', $service);
+        }
 
         $server = \App\Modules\Pterodactyl\DTO\PterodactylServerDTO::getServerFromExternalId($service);
         if ($server->suspended()) {
@@ -69,6 +74,11 @@ class PterodactylController extends \App\Http\Controllers\Controller
         $this->ensureCanManage($service, 'pterodactyl.power');
         abort_if(! in_array($power, ['start', 'stop', 'restart']), 404);
         abort_if($service->type != 'pterodactyl', 404);
+        if (! $service->isActivated()) {
+            \Session::flash('error', __('client.alerts.service_suspended'));
+
+            return redirect()->route('front.services.show', $service);
+        }
         $server = PterodactylServerDTO::getServerFromExternalId($service);
         if ($server->suspended()) {
             \Session::flash('error', __('client.alerts.service_suspended'));
