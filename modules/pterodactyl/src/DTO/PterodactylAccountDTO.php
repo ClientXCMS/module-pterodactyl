@@ -140,6 +140,11 @@ class PterodactylAccountDTO
         }
         if ($result != null) {
             $servers = PterodactylServerDTO::getServersUser(new PterodactylAccountDTO($result), $server);
+            // The e-mail address is chosen by the customer and not necessarily verified: never take over
+            // (and never reset the password of) a panel account that is not provably this customer's.
+            if (! self::belongsToCustomer(new PterodactylAccountDTO($result), $servers, $customer)) {
+                throw new ServiceDeliveryException('A Pterodactyl account already uses the e-mail address of customer #'.$customer->id.' but it was not created by ClientXCMS for this customer. Give it the external ID CLIENTXCMS-'.$customer->id.' on the panel if it really belongs to this customer, or change the customer e-mail address.', $service, 409);
+            }
             if (count($servers) == 0 && ! $result->root_admin) {
                 return (new PterodactylAccountDTO($result, false, null))->resetPassword($server, $service);
             }
@@ -147,5 +152,31 @@ class PterodactylAccountDTO
         }
 
         return PterodactylAccountDTO::createAccount($customer, $server, $service);
+    }
+
+    /**
+     * A panel account found by e-mail belongs to the customer only if ClientXCMS created it for this
+     * customer (external ID CLIENTXCMS-<id> / CLIENTXCMS<n>-<id>, see createAccount()) or if it already
+     * owns a server delivered for one of this customer's services (external ID <service id> for a
+     * Pterodactyl service, Box-<service id>-... for a Pterobox server).
+     *
+     * @param  PterodactylServerDTO[]  $servers  the servers owned by the account
+     */
+    private static function belongsToCustomer(PterodactylAccountDTO $account, array $servers, Customer $customer): bool
+    {
+        if ($account->external_id !== null && preg_match('/^CLIENTXCMS\d*-(\d+)\s*$/', $account->external_id, $matches) && (int) $matches[1] === (int) $customer->id) {
+            return true;
+        }
+        $serviceIds = [];
+        foreach ($servers as $panelServer) {
+            $externalId = trim((string) $panelServer->externalId);
+            if (ctype_digit($externalId)) {
+                $serviceIds[] = (int) $externalId;
+            } elseif (preg_match('/^Box-(\d+)-/', $externalId, $matches)) {
+                $serviceIds[] = (int) $matches[1];
+            }
+        }
+
+        return ! empty($serviceIds) && Service::where('customer_id', $customer->id)->whereIn('id', $serviceIds)->exists();
     }
 }
