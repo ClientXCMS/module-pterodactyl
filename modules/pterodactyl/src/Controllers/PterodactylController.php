@@ -9,22 +9,38 @@
 
 namespace App\Modules\Pterodactyl\Controllers;
 
+use App\Models\Admin\Permission;
 use App\Models\Provisioning\Service;
 use App\Modules\Pterodactyl\DTO\PterodactylServerDTO;
 
 class PterodactylController extends \App\Http\Controllers\Controller
 {
+    /**
+     * A customer needs the service permission (this also covers a staff member logged in as the
+     * customer); otherwise a staff member needs the permission the core requires to manage services.
+     */
+    private function ensureCanManage(Service $service, string $customerPermission): void
+    {
+        if (auth('web')->check() && auth('web')->user()->hasServicePermission($service, $customerPermission)) {
+            return;
+        }
+        if (auth('admin')->check()) {
+            staff_aborts_permission(Permission::MANAGE_SERVICES);
+
+            return;
+        }
+        abort(404);
+    }
+
     public function changeEgg(Service $service)
     {
-        if (!auth('admin')->check()) {
-            if (auth('web')->guest()) {
-                abort(404);
-            }
-            if (!auth('web')->user()->hasServicePermission($service, 'pterodactyl.changeegg')) {
-                abort(404);
-            }
-        }
+        $this->ensureCanManage($service, 'pterodactyl.changeegg');
         abort_if($service->type != 'pterodactyl', 404);
+        if (! $service->isActivated()) {
+            \Session::flash('error', __('client.alerts.service_suspended'));
+
+            return redirect()->route('front.services.show', $service);
+        }
 
         $server = \App\Modules\Pterodactyl\DTO\PterodactylServerDTO::getServerFromExternalId($service);
         if ($server->suspended()) {
@@ -53,16 +69,14 @@ class PterodactylController extends \App\Http\Controllers\Controller
 
     public function power(Service $service, string $power)
     {
-        if (! auth('admin')->check()) {
-            if (auth('web')->guest()) {
-                abort(404);
-            }
-            if (! auth('web')->user()->hasServicePermission($service, 'pterodactyl.power')) {
-                abort(404);
-            }
-        }
+        $this->ensureCanManage($service, 'pterodactyl.power');
         abort_if(! in_array($power, ['start', 'stop', 'restart']), 404);
         abort_if($service->type != 'pterodactyl', 404);
+        if (! $service->isActivated()) {
+            \Session::flash('error', __('client.alerts.service_suspended'));
+
+            return redirect()->route('front.services.show', $service);
+        }
         $server = PterodactylServerDTO::getServerFromExternalId($service);
         if ($server->suspended()) {
             \Session::flash('error', __('client.alerts.service_suspended'));

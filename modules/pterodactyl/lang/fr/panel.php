@@ -16,6 +16,7 @@ return [
     'reinstall_success' => 'Serveur réinstallé avec succès avec le nouvel egg.',
     'reinstall_error' => 'Configuration modifiée mais erreur lors de la réinstallation : ',
     'cant_get_server' => 'Impossible de récupérer les données du serveur.',
+    'egg_not_allowed' => 'Cet egg n\'est pas disponible pour ce produit.',
     'cant_get_allocation' => 'Impossible de récupérer l\'allocation du serveur.',
     'startup_error' => 'Erreur lors de la mise à jour startup : ',
     'build_error' => 'Erreur lors de la mise à jour build : ',

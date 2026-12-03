@@ -51,16 +51,7 @@ class PterodactylAccountDTO
 
     public static function createAccount(Customer $customer, Server $server, Service $service)
     {
-        $i = 0;
-        $externalId = (string) 'CLIENTXCMS-'.str_pad($customer->id, 5);
-        while (true) {
-            $existingExternalId = Http::callApi($server, self::ENDPOINT.'/external/'.$externalId);
-            if ($existingExternalId->status() == 404) {
-                break;
-            }
-            $externalId = (string) "CLIENTXCMS$i-".str_pad($customer->id, 5);
-            $i++;
-        }
+        $externalId = self::freeExternalId($customer, $server);
         $password = \Str::random(16);
         $data = [
             'email' => $customer->email,
@@ -80,6 +71,57 @@ class PterodactylAccountDTO
             return new self($response->toJson()->attributes, true, $password);
         }
         throw new ServiceDeliveryException('Error while creating pterodactyl user : '.json_encode($response->toJson()), $service, $response->status());
+    }
+
+    /**
+     * First external ID of the form CLIENTXCMS-<customer id> / CLIENTXCMS<n>-<customer id> not used on the panel.
+     */
+    private static function freeExternalId(Customer $customer, Server $server): string
+    {
+        $i = 0;
+        $externalId = (string) 'CLIENTXCMS-'.str_pad($customer->id, 5);
+        while (true) {
+            $existingExternalId = Http::callApi($server, self::ENDPOINT.'/external/'.$externalId);
+            if ($existingExternalId->status() == 404) {
+                return $externalId;
+            }
+            $externalId = (string) "CLIENTXCMS$i-".str_pad($customer->id, 5);
+            $i++;
+        }
+    }
+
+    /**
+     * Gives a panel account proven to belong to the customer (it holds one of the customer's servers) the
+     * ClientXCMS external ID of the customer, so that it is still recognised once those servers are deleted.
+     * An external ID set by someone else is never overwritten. Best effort: a failure is only logged.
+     */
+    public function linkToCustomer(Customer $customer, Server $server): void
+    {
+        if (trim((string) $this->external_id) !== '') {
+            return;
+        }
+        $externalId = self::freeExternalId($customer, $server);
+        $data = [
+            'email' => $this->email,
+            'username' => $this->username,
+            'first_name' => $this->firstname,
+            'last_name' => $this->lastname,
+            'external_id' => $externalId,
+        ];
+        if ($server->type == 'wisp') {
+            unset($data['username']);
+        }
+        $response = Http::callApi($server, self::ENDPOINT.'/'.$this->id, $data, 'PATCH');
+        if ($response->successful()) {
+            $this->external_id = $externalId;
+        } else {
+            logger()->warning('Could not set the external ID '.$externalId.' on the Pterodactyl account #'.$this->id.' of customer #'.$customer->id.' (HTTP '.$response->status().')');
+        }
+    }
+
+    public static function isExternalIdOf(?string $externalId, Customer $customer): bool
+    {
+        return $externalId !== null && preg_match('/^CLIENTXCMS\d*-(\d+)\s*$/', $externalId, $matches) && (int) $matches[1] === (int) $customer->id;
     }
 
     public function resetPassword(Server $server, Service $service, ?string $password = null)
@@ -139,13 +181,47 @@ class PterodactylAccountDTO
             }
         }
         if ($result != null) {
-            $servers = PterodactylServerDTO::getServersUser(new PterodactylAccountDTO($result), $server);
-            if (count($servers) == 0 && ! $result->root_admin) {
-                return (new PterodactylAccountDTO($result, false, null))->resetPassword($server, $service);
+            $account = new PterodactylAccountDTO($result);
+            $servers = PterodactylServerDTO::getServersUser($account, $server);
+            // The e-mail address is chosen by the customer and not necessarily verified: never take over
+            // (and never reset the password of) a panel account that is not provably this customer's.
+            if (! self::isExternalIdOf($account->external_id, $customer)) {
+                if (! self::ownsServerOfCustomer($servers, $customer)) {
+                    throw new ServiceDeliveryException('A Pterodactyl account already uses the e-mail address of customer #'.$customer->id.' but it was not created by ClientXCMS for this customer. Give it the external ID CLIENTXCMS-'.$customer->id.' on the panel if it really belongs to this customer, or change the customer e-mail address.', $service, 409);
+                }
+                // proven by one of the customer's servers: keep the link once these servers are gone
+                $account->linkToCustomer($customer, $server);
             }
-            return new PterodactylAccountDTO($result);
+            if (count($servers) == 0 && ! $result->root_admin) {
+                return $account->resetPassword($server, $service);
+            }
+
+            return $account;
         }
 
         return PterodactylAccountDTO::createAccount($customer, $server, $service);
+    }
+
+    /**
+     * A panel account found by e-mail belongs to the customer only if ClientXCMS created it for this
+     * customer (external ID CLIENTXCMS-<id> / CLIENTXCMS<n>-<id>, see createAccount(), checked with
+     * isExternalIdOf()) or if it already owns a server delivered for one of this customer's services
+     * (external ID <service id> for a Pterodactyl service, Box-<service id>-... for a Pterobox server).
+     *
+     * @param  PterodactylServerDTO[]  $servers  the servers owned by the account
+     */
+    private static function ownsServerOfCustomer(array $servers, Customer $customer): bool
+    {
+        $serviceIds = [];
+        foreach ($servers as $panelServer) {
+            $externalId = trim((string) $panelServer->externalId);
+            if (ctype_digit($externalId)) {
+                $serviceIds[] = (int) $externalId;
+            } elseif (preg_match('/^Box-(\d+)-/', $externalId, $matches)) {
+                $serviceIds[] = (int) $matches[1];
+            }
+        }
+
+        return ! empty($serviceIds) && Service::where('customer_id', $customer->id)->whereIn('id', $serviceIds)->exists();
     }
 }

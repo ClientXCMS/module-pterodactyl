@@ -1,0 +1,575 @@
+<?php
+
+/*
+ * This file is part of the CLIENTXCMS project.
+ * This file is the property of the CLIENTXCMS association. Any unauthorized use, reproduction, or download is prohibited.
+ * For more information, please consult our support: clientxcms.com/client/support.
+ * Year: 2024
+ */
+
+namespace App\Modules\Pterodactyl\Tests;
+
+use App\Exceptions\ServiceDeliveryException;
+use App\Models\Account\Customer;
+use App\Models\Admin\Admin;
+use App\Models\Admin\Permission;
+use App\Models\Provisioning\Server;
+use App\Models\Provisioning\Service;
+use App\Models\Store\Group;
+use App\Models\Store\Product;
+use App\Modules\Pterodactyl\PterodactylServerType;
+use Database\Seeders\AdminSeeder;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Http;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\TestCase;
+
+/**
+ * Security regression tests of the Pterodactyl module (power, change egg / reinstall, panel account).
+ *
+ * Runs from a ClientXCMS checkout where modules/pterodactyl is installed:
+ *   vendor/bin/phpunit modules/pterodactyl/tests/SecurityTest.php
+ *
+ * The Pterodactyl panel is replaced by a small in-memory fake that records every request.
+ */
+class SecurityTest extends TestCase
+{
+    use RefreshDatabase;
+
+    const PANEL_HOST = 'panel.pterodactyl.test';
+
+    const OTHER_EMAIL = 'someone.else@example.org';
+
+    private array $panelServers = [];
+
+    private array $panelUsers = [];
+
+    private array $panelCalls = [];
+
+    private int $nextId = 100;
+
+    protected function afterRefreshingDatabase()
+    {
+        Artisan::call('migrate', ['--path' => base_path('modules/pterodactyl/database/migrations'), '--realpath' => true, '--force' => true]);
+    }
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $loader = require base_path('vendor/autoload.php');
+        $loader->addPsr4('App\\Modules\\Pterodactyl\\', base_path('modules/pterodactyl/src'));
+        $this->app->register(\App\Modules\Pterodactyl\PterodactylServiceProvider::class);
+        $this->fakePanel();
+    }
+
+    // ------------------------------------------------------------------ owner actions
+
+    public function test_the_owner_can_power_and_reinstall_an_active_service(): void
+    {
+        $owner = Customer::factory()->create();
+        [$service, $panelServer] = $this->makeService($owner);
+
+        $this->actingAs($owner, 'web')->post("/pterodactyl/power/{$service->id}/start")
+            ->assertSessionHas('success', __('client.alerts.power_success'));
+        $this->assertSame(['signal' => 'start'], $this->panelCalls('POST', '#^client/servers/[^/]+/power$#')[0]['body']);
+
+        $this->actingAs($owner, 'web')->post("/pterodactyl/change-egg/{$service->id}", ['egg_id' => '5'])
+            ->assertSessionHas('success', __('pterodactyl::panel.reinstall_success'));
+        $this->assertCount(1, $this->panelCalls('POST', "#^application/servers/{$panelServer['id']}/reinstall$#"));
+    }
+
+    // ------------------------------------------------------------------ change egg
+
+    public function test_change_egg_refuses_an_egg_that_is_not_sold_with_the_product(): void
+    {
+        $owner = Customer::factory()->create();
+        [$service] = $this->makeService($owner, ['5---------1']);
+
+        $this->actingAs($owner, 'web')->post("/pterodactyl/change-egg/{$service->id}", ['egg_id' => '999'])
+            ->assertSessionHas('error', __('pterodactyl::panel.egg_not_allowed'));
+
+        $this->assertNoPanelWrite();
+    }
+
+    public function test_change_egg_accepts_another_egg_of_the_product_and_a_plain_reinstall(): void
+    {
+        $owner = Customer::factory()->create();
+        [$service, $panelServer] = $this->makeService($owner, ['5---------1', '7---------2'], ['egg' => 42]);
+
+        // the current egg (42) is not sold any more, but reinstalling it as it is stays possible
+        $this->actingAs($owner, 'web')->post("/pterodactyl/change-egg/{$service->id}")
+            ->assertSessionHas('success', __('pterodactyl::panel.reinstall_success'));
+        $this->assertSame(42, $this->panelCalls('PATCH', '#/startup$#')[0]['body']['egg']);
+
+        $this->actingAs($owner, 'web')->post("/pterodactyl/change-egg/{$service->id}", ['egg_id' => '7'])
+            ->assertSessionHas('success', __('pterodactyl::panel.reinstall_success'));
+        $this->assertSame(7, $this->panelCalls('PATCH', '#/startup$#')[1]['body']['egg']);
+        $this->assertCount(2, $this->panelCalls('POST', "#^application/servers/{$panelServer['id']}/reinstall$#"));
+    }
+
+    // ------------------------------------------------------------------ service state
+
+    public static function inactiveStatuses(): array
+    {
+        return [['suspended'], ['expired'], ['cancelled'], ['pending']];
+    }
+
+    #[DataProvider('inactiveStatuses')]
+    public function test_power_and_reinstall_are_refused_while_the_service_is_not_active(string $status): void
+    {
+        $owner = Customer::factory()->create();
+        [$service] = $this->makeService($owner, ['5---------1'], [], $status);
+
+        $this->actingAs($owner, 'web')->post("/pterodactyl/power/{$service->id}/start")
+            ->assertSessionHas('error', __('client.alerts.service_suspended'));
+        $this->actingAs($owner, 'web')->post("/pterodactyl/change-egg/{$service->id}", ['egg_id' => '5'])
+            ->assertSessionHas('error', __('client.alerts.service_suspended'));
+
+        $this->assertNoPanelWrite();
+    }
+
+    // ------------------------------------------------------------------ access control
+
+    public function test_a_visitor_or_another_customer_cannot_power_or_reinstall(): void
+    {
+        [$service] = $this->makeService(Customer::factory()->create());
+
+        $this->post("/pterodactyl/power/{$service->id}/stop")->assertNotFound();
+        $this->post("/pterodactyl/change-egg/{$service->id}", ['egg_id' => '5'])->assertNotFound();
+        $attacker = Customer::factory()->create();
+        $this->actingAs($attacker, 'web')->post("/pterodactyl/power/{$service->id}/stop")->assertNotFound();
+        $this->actingAs($attacker, 'web')->post("/pterodactyl/change-egg/{$service->id}", ['egg_id' => '5'])->assertNotFound();
+
+        $this->assertNoPanelWrite();
+    }
+
+    public function test_a_staff_member_without_the_manage_services_permission_cannot_power_or_reinstall(): void
+    {
+        [$service] = $this->makeService(Customer::factory()->create());
+        $staff = $this->staff([]);
+
+        $this->actingAs($staff, 'admin')->post("/pterodactyl/power/{$service->id}/stop")->assertForbidden();
+        $this->actingAs($staff, 'admin')->post("/pterodactyl/change-egg/{$service->id}", ['egg_id' => '5'])->assertForbidden();
+
+        $this->assertNoPanelWrite();
+    }
+
+    public function test_a_staff_member_logged_in_as_the_customer_can_power_without_the_staff_permission(): void
+    {
+        $owner = Customer::factory()->create();
+        [$service] = $this->makeService($owner);
+
+        $this->actingAs($this->staff([]), 'admin')->actingAs($owner, 'web')->post("/pterodactyl/power/{$service->id}/start")
+            ->assertSessionHas('success', __('client.alerts.power_success'));
+        $this->assertCount(1, $this->panelCalls('POST', '#^client/servers/[^/]+/power$#'));
+    }
+
+    public function test_a_staff_member_with_the_manage_services_permission_can_power(): void
+    {
+        [$service] = $this->makeService(Customer::factory()->create());
+
+        $this->actingAs($this->staff([Permission::MANAGE_SERVICES]), 'admin')->post("/pterodactyl/power/{$service->id}/stop")
+            ->assertSessionHas('success', __('client.alerts.power_success'));
+        $this->assertSame(['signal' => 'stop'], $this->panelCalls('POST', '#^client/servers/[^/]+/power$#')[0]['body']);
+    }
+
+    // ------------------------------------------------------------------ panel account bound by e-mail
+
+    public function test_delivery_does_not_take_over_a_panel_account_that_only_shares_the_email(): void
+    {
+        $victim = $this->addPanelUser(self::OTHER_EMAIL);   // e.g. a staff / sub-user account without own server
+        $attacker = Customer::factory()->create(['email' => self::OTHER_EMAIL, 'email_verified_at' => null]);
+        $service = $this->pendingService($attacker);
+
+        try {
+            (new PterodactylServerType)->createAccount($service);
+            $this->fail('the delivery must be refused');
+        } catch (ServiceDeliveryException $e) {
+            $this->assertStringContainsString('not created by ClientXCMS for this customer', $e->getMessage());
+        }
+
+        $this->assertNoPanelWrite();
+        $this->assertSame($victim, $this->panelUsers[$victim['id']]);
+    }
+
+    public function test_delivery_does_not_adopt_a_root_admin_or_a_user_with_servers_found_by_email(): void
+    {
+        $admin = $this->addPanelUser(self::OTHER_EMAIL, null, true);
+        $this->addPanelServer($admin['id'], ['external_id' => null]);
+        $attacker = Customer::factory()->create(['email' => self::OTHER_EMAIL]);
+
+        $this->expectException(ServiceDeliveryException::class);
+        try {
+            (new PterodactylServerType)->createAccount($this->pendingService($attacker));
+        } finally {
+            $this->assertCount(0, $this->panelCalls('POST', '#^application/servers$#'));
+        }
+    }
+
+    public function test_changing_the_profile_email_does_not_reset_someone_elses_panel_password(): void
+    {
+        $victim = $this->addPanelUser(self::OTHER_EMAIL);
+        $attacker = Customer::factory()->create();
+        [$service] = $this->makeService($attacker);
+        $attacker->forceFill(['email' => self::OTHER_EMAIL, 'email_verified_at' => null])->save();
+
+        try {
+            $this->actingAs($attacker->fresh(), 'web')->post("/pterodactyl/power/{$service->id}/start");
+        } catch (ServiceDeliveryException $e) {
+            // depending on the exception handling of the test environment
+        }
+
+        $this->assertNoPanelWrite();
+        $this->assertCount(0, $this->panelCalls('PATCH', "#^application/users/{$victim['id']}$#"));
+    }
+
+    public function test_delivery_creates_a_panel_account_for_a_new_customer(): void
+    {
+        $customer = Customer::factory()->create();
+
+        $result = (new PterodactylServerType)->createAccount($this->pendingService($customer));
+
+        $this->assertTrue($result->success, (string) $result->message);
+        $created = $this->panelCalls('POST', '#^application/users$#');
+        $this->assertCount(1, $created);
+        $this->assertSame($customer->email, $created[0]['body']['email']);
+        $this->assertSame($this->panelUserByEmail($customer->email)['id'], $this->panelCalls('POST', '#^application/servers$#')[0]['body']['user']);
+    }
+
+    public function test_delivery_reuses_the_panel_account_clientxcms_created_for_the_customer(): void
+    {
+        $customer = Customer::factory()->create();
+        $account = $this->addPanelUser($customer->email, 'CLIENTXCMS-'.str_pad($customer->id, 5));
+
+        $result = (new PterodactylServerType)->createAccount($this->pendingService($customer));
+
+        $this->assertTrue($result->success, (string) $result->message);
+        $this->assertCount(0, $this->panelCalls('POST', '#^application/users$#'));
+        $this->assertSame($account['id'], $this->panelCalls('POST', '#^application/servers$#')[0]['body']['user']);
+    }
+
+    public function test_delivery_reuses_a_panel_account_that_already_holds_a_server_of_the_customer(): void
+    {
+        // an account without ClientXCMS external id (created by hand / by an older version) holding one of the customer's services
+        $customer = Customer::factory()->create();
+        $account = $this->addPanelUser($customer->email);
+        $this->makeService($customer);
+
+        $result = (new PterodactylServerType)->createAccount($this->pendingService($customer));
+
+        $this->assertTrue($result->success, (string) $result->message);
+        $this->assertCount(0, $this->panelCalls('POST', '#^application/users$#'));
+        $this->assertSame($account['id'], $this->panelCalls('POST', '#^application/servers$#')[0]['body']['user']);
+        // the proven link is recorded on the account, without touching its password
+        $patch = $this->panelCalls('PATCH', "#^application/users/{$account['id']}$#");
+        $this->assertCount(1, $patch);
+        $this->assertSame('CLIENTXCMS-'.str_pad($customer->id, 5), $patch[0]['body']['external_id']);
+        $this->assertArrayNotHasKey('password', $patch[0]['body']);
+    }
+
+    public function test_an_account_linked_through_a_server_stays_usable_after_the_servers_are_deleted(): void
+    {
+        $customer = Customer::factory()->create();
+        $account = $this->addPanelUser($customer->email);   // adopted by an older version: no external id
+        [$service] = $this->makeService($customer);
+        // any use of the service proves the link and records it
+        $this->actingAs($customer, 'web')->post("/pterodactyl/power/{$service->id}/start")
+            ->assertSessionHas('success', __('client.alerts.power_success'));
+        $this->panelServers = [];
+
+        $result = (new PterodactylServerType)->createAccount($this->pendingService($customer));
+
+        $this->assertTrue($result->success, (string) $result->message);
+        $this->assertCount(0, $this->panelCalls('POST', '#^application/users$#'));
+        $this->assertSame($account['id'], $this->panelCalls('POST', '#^application/servers$#')[0]['body']['user']);
+    }
+
+    public function test_a_proven_account_keeps_an_external_id_set_by_someone_else(): void
+    {
+        $customer = Customer::factory()->create();
+        $account = $this->addPanelUser($customer->email, 'OTHER-SYSTEM-7');
+        $this->makeService($customer);
+
+        $result = (new PterodactylServerType)->createAccount($this->pendingService($customer));
+
+        $this->assertTrue($result->success, (string) $result->message);
+        $this->assertCount(0, $this->panelCalls('PATCH', '#^application/users/#'));
+        $this->assertSame('OTHER-SYSTEM-7', $this->panelUsers[$account['id']]['external_id']);
+    }
+
+    // ------------------------------------------------------------------ import
+
+    public function test_import_keeps_the_server_owner_that_has_the_customer_email(): void
+    {
+        // a server created by hand on the panel, for an account created by hand with the customer's e-mail
+        $customer = Customer::factory()->create();
+        $account = $this->addPanelUser($customer->email);
+        $panelServer = $this->addPanelServer($account['id']);
+        $service = $this->pendingService($customer);
+
+        $result = (new \App\Modules\Pterodactyl\ImportServicePterodactyl)->import($service, ['pterodactylserver_id' => $panelServer['id']]);
+
+        $this->assertTrue($result->success, (string) $result->message);
+        $details = $this->panelCalls('PATCH', "#^application/servers/{$panelServer['id']}/details$#");
+        $this->assertSame($account['id'], $details[0]['body']['user']);
+        $this->assertSame((string) $service->id, $details[0]['body']['external_id']);
+        $this->assertSame('CLIENTXCMS-'.str_pad($customer->id, 5), $this->panelUsers[$account['id']]['external_id']);
+        $this->assertCount(0, $this->panelCalls('POST', '#^application/users$#'));
+    }
+
+    public function test_import_reports_an_error_instead_of_taking_over_an_account_that_only_shares_the_email(): void
+    {
+        $victim = $this->addPanelUser(self::OTHER_EMAIL);
+        $panelServer = $this->addPanelServer($this->addPanelUser('owner@example.org')['id']);
+        $customer = Customer::factory()->create(['email' => self::OTHER_EMAIL]);
+        $service = $this->pendingService($customer);
+
+        $result = (new \App\Modules\Pterodactyl\ImportServicePterodactyl)->import($service, ['pterodactylserver_id' => $panelServer['id']]);
+
+        $this->assertFalse($result->success);
+        $this->assertStringContainsString('not created by ClientXCMS for this customer', (string) $result->message);
+        $this->assertNoPanelWrite();
+        $this->assertSame($victim, $this->panelUsers[$victim['id']]);
+    }
+
+    public function test_import_does_not_hand_a_panel_administrator_account_to_a_customer(): void
+    {
+        $admin = $this->addPanelUser(self::OTHER_EMAIL, null, true);
+        $panelServer = $this->addPanelServer($admin['id']);
+        $customer = Customer::factory()->create(['email' => self::OTHER_EMAIL]);
+
+        $result = (new \App\Modules\Pterodactyl\ImportServicePterodactyl)->import($this->pendingService($customer), ['pterodactylserver_id' => $panelServer['id']]);
+
+        $this->assertFalse($result->success);
+        $this->assertNoPanelWrite();
+    }
+
+    // ------------------------------------------------------------------ fixtures
+
+    private function assertNoPanelWrite(): void
+    {
+        $writes = array_filter($this->panelCalls, fn ($call) => $call['method'] !== 'GET');
+        $this->assertSame([], array_values($writes), 'no request that changes anything was sent to the panel');
+    }
+
+    private function staff(array $permissions): Admin
+    {
+        $this->seed(AdminSeeder::class);
+        $staff = Admin::first();
+        $role = $staff->role;
+        $role->permissions()->detach();
+        foreach ($permissions as $name) {
+            $role->permissions()->attach(Permission::firstOrCreate(['name' => $name], ['label' => $name, 'group' => 'services']));
+        }
+        $role->is_admin = false;
+        $role->save();
+
+        return $staff->fresh();
+    }
+
+    private function product(array $eggs): Product
+    {
+        $server = $this->panel();
+        $group = Group::first() ?? Group::factory()->create(['name' => 'Games', 'description' => 'Games', 'status' => 'active', 'sort_order' => 1]);
+        $product = Product::factory(['group_id' => $group->id])->create(['type' => 'pterodactyl', 'status' => 'active']);
+        // not PterodactylConfig::create(): the model's default attributes contain a column the table does not have
+        \DB::table('pterodactyl_configs')->insert([
+            'product_id' => $product->id, 'server_id' => $server->id, 'memory' => 2, 'disk' => 5, 'io' => 500, 'cpu' => 100,
+            'eggs' => json_encode($eggs), 'location_id' => 1, 'backups' => 1, 'databases' => 1, 'allocations' => 1, 'swap' => 0,
+            'dedicated_ip' => 0, 'oom_kill' => 0, 'server_name' => "%owner_username%'s server", 'server_description' => '%service_expiration%',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        return $product;
+    }
+
+    private function panel(): Server
+    {
+        return Server::where('type', 'pterodactyl')->first() ?? Server::create([
+            'name' => 'Panel', 'port' => 443, 'username' => 'ptlc_CLIENT_KEY', 'password' => 'ptla_APPLICATION_KEY', 'type' => 'pterodactyl',
+            'address' => self::PANEL_HOST, 'hostname' => self::PANEL_HOST, 'maxaccounts' => 0, 'status' => 'active',
+        ]);
+    }
+
+    /** A delivered service of $owner: one panel server (external id = service id) under the owner's panel account. */
+    private function makeService(Customer $owner, array $eggs = ['5---------1'], array $serverOverrides = [], string $status = 'active'): array
+    {
+        $product = $this->product($eggs);
+        // the panel account ClientXCMS created for the customer, unless the test created another one before
+        $account = $this->panelUserByEmail($owner->email) ?? $this->addPanelUser($owner->email, 'CLIENTXCMS-'.str_pad($owner->id, 5));
+        $service = Service::factory()->create([
+            'customer_id' => $owner->id, 'type' => 'pterodactyl', 'product_id' => $product->id,
+            'server_id' => $this->panel()->id, 'status' => $status, 'name' => 'Server of '.$owner->id,
+        ]);
+        $panelServer = $this->addPanelServer($account['id'], array_merge(['external_id' => (string) $service->id], $serverOverrides));
+        $this->panelCalls = [];
+
+        return [$service->fresh(), $panelServer];
+    }
+
+    private function pendingService(Customer $customer): Service
+    {
+        $product = $this->product(['5---------1']);
+        $this->panelCalls = [];
+
+        return Service::factory()->create([
+            'customer_id' => $customer->id, 'type' => 'pterodactyl', 'product_id' => $product->id,
+            'server_id' => $this->panel()->id, 'status' => 'pending', 'data' => ['eggname' => 'Egg 5'],
+        ])->fresh();
+    }
+
+    // ------------------------------------------------------------------ fake Pterodactyl panel
+
+    private function addPanelUser(string $email, ?string $externalId = null, bool $rootAdmin = false): array
+    {
+        $id = $this->nextId++;
+
+        return $this->panelUsers[$id] = [
+            'id' => $id, 'external_id' => $externalId, 'uuid' => 'user-'.$id, 'username' => 'user'.$id, 'email' => $email,
+            'first_name' => 'Panel', 'last_name' => 'User'.$id, 'language' => 'en', 'root_admin' => $rootAdmin, '2fa' => false,
+        ];
+    }
+
+    private function panelUserByEmail(string $email): ?array
+    {
+        foreach ($this->panelUsers as $user) {
+            if (strtolower($user['email']) === strtolower($email)) {
+                return $user;
+            }
+        }
+
+        return null;
+    }
+
+    private function addPanelServer(int $userId, array $overrides = []): array
+    {
+        $id = $this->nextId++;
+
+        return $this->panelServers[$id] = array_replace_recursive([
+            'id' => $id, 'external_id' => null, 'uuid' => 'server-'.$id, 'identifier' => 'ident'.$id, 'name' => 'server '.$id,
+            'description' => '', 'suspended' => false, 'user' => $userId, 'node' => 1, 'allocation' => 1000 + $id, 'nest' => 1, 'egg' => 5,
+            'limits' => ['memory' => 1024, 'swap' => 0, 'disk' => 1024, 'io' => 500, 'cpu' => 100],
+            'feature_limits' => ['databases' => 0, 'allocations' => 1, 'backups' => 0],
+            'container' => ['startup' => './start', 'image' => 'ghcr.io/test/image', 'installed' => 1, 'environment' => []],
+            'relationships' => ['allocations' => ['object' => 'list', 'data' => [
+                ['object' => 'allocation', 'attributes' => ['id' => 1000 + $id, 'ip' => '203.0.113.10', 'alias' => null, 'port' => 25000 + $id, 'assigned' => true]],
+            ]]],
+        ], $overrides);
+    }
+
+    private function panelCalls(?string $method = null, ?string $pathRegex = null): array
+    {
+        return array_values(array_filter($this->panelCalls, fn ($call) => ($method === null || $call['method'] === $method)
+            && ($pathRegex === null || preg_match($pathRegex, $call['api'].'/'.$call['path']))));
+    }
+
+    private function fakePanel(): void
+    {
+        Http::fake(function (Request $request) {
+            $parts = parse_url($request->url());
+            if (($parts['host'] ?? '') !== self::PANEL_HOST || ! preg_match('#^/api/(application|client)/(.*)$#', $parts['path'] ?? '', $m)) {
+                return $this->notFound();
+            }
+            [$api, $path, $query] = [$m[1], rtrim($m[2], '/'), urldecode($parts['query'] ?? '')];
+            $body = json_decode($request->body(), true) ?: [];
+            $this->panelCalls[] = ['method' => $request->method(), 'api' => $api, 'path' => $path, 'query' => $query, 'body' => $body];
+            if ($api === 'client') {
+                if ($request->method() === 'POST' && preg_match('#^servers/[^/]+/power$#', $path)) {
+                    return Http::response('', 204);
+                }
+                if ($request->method() === 'GET' && preg_match('#^servers/[^/]+/resources$#', $path)) {
+                    return Http::response(['object' => 'stats', 'attributes' => ['current_state' => 'running', 'resources' => []]]);
+                }
+
+                return $this->notFound();
+            }
+
+            return $this->application($request->method(), $path, $query, $body);
+        });
+    }
+
+    private function notFound()
+    {
+        return Http::response(['errors' => [['code' => 'NotFoundHttpException', 'status' => '404', 'detail' => 'Not found']]], 404);
+    }
+
+    private function collection(string $object, array $rows)
+    {
+        return Http::response([
+            'object' => 'list',
+            'data' => array_map(fn ($row) => ['object' => $object, 'attributes' => $row], array_values($rows)),
+            'meta' => ['pagination' => ['total' => count($rows), 'count' => count($rows), 'per_page' => 250, 'current_page' => 1, 'total_pages' => 1]],
+        ]);
+    }
+
+    private function application(string $method, string $path, string $query, array $body)
+    {
+        if ($path === 'users' && $method === 'GET') {
+            preg_match('/filter\[email\]=([^&]*)/', $query, $m);
+
+            return $this->collection('user', array_filter($this->panelUsers, fn ($u) => empty($m[1]) || stripos($u['email'], $m[1]) !== false));
+        }
+        if ($path === 'users' && $method === 'POST') {
+            if ($this->panelUserByEmail($body['email'] ?? '')) {
+                return Http::response(['errors' => [['code' => 'ValidationException', 'detail' => 'The email has already been taken.']]], 422);
+            }
+            $user = $this->addPanelUser($body['email'], $body['external_id'] ?? null);
+
+            return Http::response(['object' => 'user', 'attributes' => $user], 201);
+        }
+        if (preg_match('#^users/external/(.+)$#', $path, $m)) {
+            foreach ($this->panelUsers as $user) {
+                if ((string) $user['external_id'] === $m[1]) {
+                    return Http::response(['object' => 'user', 'attributes' => $user]);
+                }
+            }
+
+            return $this->notFound();
+        }
+        if (preg_match('#^users/(\d+)$#', $path, $m) && isset($this->panelUsers[$m[1]])) {
+            if ($method === 'PATCH') {
+                $this->panelUsers[$m[1]] = array_replace($this->panelUsers[$m[1]], array_intersect_key($body, ['email' => 1, 'username' => 1, 'first_name' => 1, 'last_name' => 1, 'external_id' => 1]));
+            }
+
+            return Http::response(['object' => 'user', 'attributes' => $this->panelUsers[$m[1]]]);
+        }
+        if ($method === 'GET' && preg_match('#^nests/(\d+)/eggs/(\d+)$#', $path, $m)) {
+            return Http::response(['object' => 'egg', 'attributes' => [
+                'id' => (int) $m[2], 'nest' => (int) $m[1], 'name' => 'Egg '.$m[2], 'docker_image' => 'ghcr.io/test/egg', 'startup' => './egg',
+                'relationships' => ['variables' => ['object' => 'list', 'data' => []]],
+            ]]);
+        }
+        if ($path === 'servers' && $method === 'GET') {
+            return $this->collection('server', $this->panelServers);
+        }
+        if ($path === 'servers' && $method === 'POST') {
+            $server = $this->addPanelServer((int) $body['user'], ['external_id' => $body['external_id'] ?? null, 'egg' => $body['egg'] ?? 5]);
+
+            return Http::response(['object' => 'server', 'attributes' => $server], 201);
+        }
+        if ($method === 'GET' && preg_match('#^servers/external/(.+)$#', $path, $m)) {
+            foreach ($this->panelServers as $server) {
+                if ((string) $server['external_id'] === $m[1]) {
+                    return Http::response(['object' => 'server', 'attributes' => $server]);
+                }
+            }
+
+            return $this->notFound();
+        }
+        if (preg_match('#^servers/(\d+)(?:/(build|details|startup|reinstall))?$#', $path, $m) && isset($this->panelServers[$m[1]])) {
+            $id = (int) $m[1];
+            if ($method === 'POST') {
+                return Http::response('', 204);
+            }
+            if ($method === 'PATCH' && ($m[2] ?? null) === 'startup') {
+                $this->panelServers[$id]['egg'] = $body['egg'] ?? $this->panelServers[$id]['egg'];
+            }
+
+            return Http::response(['object' => 'server', 'attributes' => $this->panelServers[$id]]);
+        }
+
+        return $this->notFound();
+    }
+}
