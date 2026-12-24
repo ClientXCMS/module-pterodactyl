@@ -6,6 +6,10 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le pr
 
 ## [Non publié]
 
+### Modifié
+
+- Avec une version de ClientXCMS qui masque les mots de passe dans l'historique des courriels, la copie archivée du courriel de livraison ne contient plus celui du panel.
+
 ### Corrigé
 
 - Un service transféré à un autre client donne son serveur au compte de ce client sur le panel. Si ce compte est créé pour l'occasion, le client reçoit ses accès par courriel.

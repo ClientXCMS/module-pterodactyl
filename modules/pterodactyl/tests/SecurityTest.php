@@ -14,12 +14,15 @@ use App\Events\Core\Service\ServiceDeliveryFailed;
 use App\Exceptions\ServiceDeliveryException;
 use App\Models\Account\Customer;
 use App\Models\Account\CustomerAccountAccess;
+use App\Models\Account\EmailMessage;
 use App\Models\Admin\Admin;
+use App\Models\Admin\EmailTemplate;
 use App\Models\Admin\Permission;
 use App\Models\Provisioning\Server;
 use App\Models\Provisioning\Service;
 use App\Models\Store\Group;
 use App\Models\Store\Product;
+use App\Modules\Pterodactyl\DTO\PterodactylAccountDTO;
 use App\Modules\Pterodactyl\PterodactylData;
 use App\Modules\Pterodactyl\PterodactylMail;
 use App\Modules\Pterodactyl\PterodactylServerType;
@@ -461,6 +464,25 @@ class SecurityTest extends TestCase
 
         $this->assertSame($this->panelUserByEmail($new->email)['id'], $this->panelServers[$panelServer['id']]['user']);
         Notification::assertSentTo($new, PterodactylMail::class);
+    }
+
+    // ------------------------------------------------------------------ mail with the access to the panel
+
+    public function test_the_mail_gives_the_password_and_its_archived_copy_hides_it(): void
+    {
+        if (! defined(EmailTemplate::class.'::ARCHIVED_COPY')) {
+            $this->markTestSkipped('This version of ClientXCMS does not mask the passwords in the archive of the mails.');
+        }
+        config(['mail.default' => 'array']);
+        EmailTemplate::where('name', 'pterodactyl')->delete();
+        EmailTemplate::create(['name' => 'pterodactyl', 'locale' => 'en_GB', 'subject' => 'Server', 'content' => 'Access to {{ ip }} : {{ password }}', 'button_text' => 'Login']);
+        $account = new PterodactylAccountDTO((object) $this->addPanelUser('player@example.org'), true, 'Panel-Passw0rd');
+        Customer::factory()->create()->notifyNow(new PterodactylMail('203.0.113.10:25565', $account, 'https://'.self::PANEL_HOST));
+
+        $this->assertStringContainsString('Panel-Passw0rd', app('mailer')->getSymfonyTransport()->messages()->last()->toString());
+        $archived = EmailMessage::latest('id')->first()->content;
+        $this->assertStringContainsString('Access to 203.0.113.10:25565', $archived);
+        $this->assertStringNotContainsString('Panel-Passw0rd', $archived);
     }
 
     // ------------------------------------------------------------------ client API
