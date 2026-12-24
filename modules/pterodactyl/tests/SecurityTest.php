@@ -17,13 +17,19 @@ use App\Models\Provisioning\Server;
 use App\Models\Provisioning\Service;
 use App\Models\Store\Group;
 use App\Models\Store\Product;
+use App\Modules\Pterodactyl\PterodactylData;
 use App\Modules\Pterodactyl\PterodactylServerType;
+use App\Services\Provisioning\ClientServiceFields;
 use Database\Seeders\AdminSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
+use Illuminate\Log\Events\MessageLogged;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Laravel\Sanctum\Sanctum;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
@@ -176,6 +182,32 @@ class SecurityTest extends TestCase
             $this->assertCount(1, array_unique($sent, SORT_REGULAR));
             $this->assertSame('Exp: '.$stored->expires_at->format('d/m/y'), $sent[0]['body']['description']);
         }
+    }
+
+    // ------------------------------------------------------------------ client API
+
+    public function test_the_client_api_returns_the_declared_fields_of_a_service_and_no_access_to_the_panel(): void
+    {
+        if (! class_exists(ClientServiceFields::class)) {
+            $this->markTestSkipped('The client API reads the declared fields from ClientXCMS 2.18.');
+        }
+        $undeclared = [];
+        Log::listen(function (MessageLogged $event) use (&$undeclared) {
+            if ($event->message === ClientServiceFields::UNDECLARED) {
+                $undeclared = $event->context['fields'];
+            }
+        });
+        $owner = Customer::factory()->create();
+        [$service] = $this->makeService($owner);
+        $data = ['eggId' => '5', 'nestId' => '1', 'eggname' => 'Egg 5', 'domain_subdomain' => 'play.games.example', 'server_id' => 9000];
+        $service->forceFill(['data' => $data])->saveQuietly();
+        Sanctum::actingAs($owner, ['client-api']);
+
+        $response = $this->getJson('/api/client/services/'.$service->id)->assertOk()
+            ->assertDontSee('ptlc_CLIENT_KEY')->assertDontSee('ptla_APPLICATION_KEY')->assertDontSee(self::PANEL_HOST);
+
+        $this->assertEquals(['eggname' => 'Egg 5', 'domain_subdomain' => 'play.games.example'], Arr::only($response->json('data.data'), (new PterodactylData)->clientFields()));
+        $this->assertEqualsCanonicalizing(['eggId', 'nestId', 'server_id'], $undeclared);
     }
 
     // ------------------------------------------------------------------ access control

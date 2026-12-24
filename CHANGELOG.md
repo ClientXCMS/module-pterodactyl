@@ -10,6 +10,7 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le pr
 
 - Réglage par serveur : la métadonnée `accept_unencrypted_connection` à `true` accepte de joindre le panel en HTTP. Les serveurs déjà enregistrés avec un port autre que 443 et une adresse sans `http://` ni `https://`, jusque-là joints en HTTP, la reçoivent à la migration et continuent de fonctionner. Leur adresse ne change pas.
 - Un panel joint en HTTP est signalé une fois par jour dans le journal, et par le test de connexion.
+- L'API client annonce les champs d'un service utiles au client : le nom de l'egg et le sous-domaine choisi (ClientXCMS 2.18).
 
 ### Modifié
 

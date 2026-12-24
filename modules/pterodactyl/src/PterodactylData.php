@@ -24,6 +24,12 @@ class PterodactylData extends \App\Abstracts\AbstractProductData
 
     protected string $namespace = 'pterodactyl';
 
+    /** Fields the client API may return to the customer (ClientXCMS 2.18). */
+    public function clientFields(): array
+    {
+        return ['eggname', 'domain_subdomain'];
+    }
+
     public function primary(ProductDataDTO $productDataDTO): string
     {
         return $productDataDTO->data['eggname'] ?? '';
