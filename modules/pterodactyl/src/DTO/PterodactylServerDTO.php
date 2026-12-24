@@ -579,7 +579,10 @@ class PterodactylServerDTO
         logger()->info('ChangeEgg - Updating startup', [
             'server_id' => $this->id,
             'service_id' => $service->id,
-            'payload' => $startupPayload
+            'egg' => $startupPayload['egg'],
+            'image' => $image,
+            // the values may hold licence keys and passwords
+            'variables' => array_keys($startupPayload['environment']),
         ]);
 
         $updateStartupResult = Http::callApi(
@@ -595,7 +598,6 @@ class PterodactylServerDTO
             logger()->error('ChangeEgg - Error updating startup', [
                 'server_id' => $this->id,
                 'error' => $updateStartupResult->formattedErrors(),
-                'response' => $updateStartupResult->toJson()
             ]);
             throw new ExternalApiException(__('pterodactyl::panel.startup_error') . $updateStartupResult->formattedErrors());
         }

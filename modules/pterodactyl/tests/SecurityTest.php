@@ -131,6 +131,31 @@ class SecurityTest extends TestCase
         $this->assertCount(2, $this->panelCalls('POST', "#^application/servers/{$panelServer['id']}/reinstall$#"));
     }
 
+    #[DataProvider('startupAnswers')]
+    public function test_the_values_of_the_egg_variables_are_not_logged(?int $refusal): void
+    {
+        $owner = Customer::factory()->create();
+        [$service, $panelServer] = $this->makeService($owner, ['5---------1'], ['egg' => 42, 'container' => ['startup' => './start', 'image' => 'img', 'installed' => 1, 'environment' => ['LICENSE' => 'cfxk_private']]]);
+        if ($refusal !== null) {
+            $this->panelAnswers = ["PATCH servers/{$panelServer['id']}/startup" => fn () => Http::response(['errors' => [['code' => 'x', 'detail' => 'refused', 'meta' => ['value' => 'cfxk_private']]]], $refusal)];
+        }
+        $logged = '';
+        Log::listen(function (MessageLogged $event) use (&$logged) {
+            $logged .= $event->message.json_encode($event->context);
+        });
+
+        $this->actingAs($owner, 'web')->post("/pterodactyl/change-egg/{$service->id}");
+
+        $this->assertSame('cfxk_private', $this->panelCalls('PATCH', '#/startup$#')[0]['body']['environment']['LICENSE']);
+        $this->assertStringContainsString('LICENSE', $logged);
+        $this->assertStringNotContainsString('cfxk_private', $logged);
+    }
+
+    public static function startupAnswers(): array
+    {
+        return ['accepted' => [null], 'refused' => [422]];
+    }
+
     // ------------------------------------------------------------------ egg chosen with an order
 
     public function test_an_order_only_accepts_the_eggs_of_its_own_product(): void
