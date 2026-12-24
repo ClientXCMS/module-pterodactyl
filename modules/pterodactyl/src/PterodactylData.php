@@ -44,32 +44,10 @@ class PterodactylData extends \App\Abstracts\AbstractProductData
         if ($config == null) {
             return __('provisioning.product_not_configured');
         }
-        $eggs = Cache::rememberForever("pterodactyl_http_{$productDataDTO->product->id}", function () use ($productDataDTO, $config) {
-            if (count($config->eggs) == 1) {
-                [$egg, $nest] = explode(PterodactylConfig::DELIMITER, $config->eggs[0]);
-                $result = Http::callApi(Server::find($config->server_id), "nests/$nest/eggs/$egg");
-                if ($result->status() == 200) {
-                    return [
-                        'eggnames' => [$result->toJson()->attributes->name => $result->toJson()->attributes->name],
-                        'defaultEgg' => $result->toJson()->attributes->name,
-                    ];
-                }
+        $eggnames = $this->getEggs($config->eggs, $config->server_id, $productDataDTO->product->id);
 
-                return [
-                    'eggnames' => [],
-                    'defaultEgg' => 'Not found',
-                ];
-            }
-            $eggs = $this->getEggs($config->eggs, $config->server_id, $productDataDTO->product->id);
-
-            return [
-                'eggnames' => $eggs,
-                'defaultEgg' => $eggs[array_key_first($eggs)] ?? '',
-            ];
-        });
-
-        $data['eggnames'] = $eggs['eggnames'];
-        $data['eggname'] = $productDataDTO->data['eggname'] ?? $eggs['defaultEgg'];
+        $data['eggnames'] = $eggnames;
+        $data['eggname'] = $productDataDTO->data['eggname'] ?? $eggnames[array_key_first($eggnames)] ?? 'Not found';
         if (app('extension')->extensionIsEnabled('cloudflaresubdomains')){
             $data['subdomains'] = SubdomainHost::getItemsByMetadata("cloudflare_zone_id");
         } else {
@@ -88,10 +66,10 @@ class PterodactylData extends \App\Abstracts\AbstractProductData
     public function validate(): array
     {
         if (!app('extension')->extensionIsEnabled('cloudflaresubdomains') || SubdomainHost::count() == 0) {
-            return ['eggname' => ['string']];
+            return ['eggname' => ['string', 'max:191']];
         }
         return [
-            'eggname' => ['string'],
+            'eggname' => ['string', 'max:191'],
             'domain_subdomain' => ['nullable', 'string', 'max:255', new DomainIsNotRegisted(true), new RequiredIf(function () {
                 return request()->input('domain') == null && SubdomainHost::count() > 0;
             })],
@@ -132,7 +110,7 @@ class PterodactylData extends \App\Abstracts\AbstractProductData
 
             if ($egg == null || $nest == null) {
                 return [
-                    'error' => 'Please clear cache in extension page'
+                    'error' => __('pterodactyl::panel.egg_not_allowed'),
                 ];
             }
         }
@@ -152,44 +130,47 @@ class PterodactylData extends \App\Abstracts\AbstractProductData
 
     public function getEggs(array $eggsAndNest, int $serverId, int $productId): array
     {
-        return Cache::rememberForever("pterodactyl_eggs_$productId", function () use ($eggsAndNest, $serverId) {
-            $eggs = [];
-            foreach ($eggsAndNest as $value) {
-                [$egg, $nest] = explode(PterodactylConfig::DELIMITER, $value);
-                $server = Server::find($serverId);
-                $response = Http::callApi($server, "nests/$nest/eggs/$egg?include=variables");
-                if ($response->status() == 200) {
-                    $response = $response->toJson();
-                    $eggs[$response->attributes->name] = $response->attributes->name;
-                } else {
-                    //throw new \Exception($server->name.' : Egg '.$egg.' cannot be reached (check your application key permission) Statut code : '.$response->status());
-                }
-            }
+        $names = array_keys($this->eggsByName($eggsAndNest, $serverId));
 
-            return $eggs;
-        });
+        return array_combine($names, $names);
     }
 
+    /** @return array{0: string|null, 1: string|null} egg and nest, null when the name is not one of these eggs */
     public function getEgg(array $eggsAndNest, string $eggname, int $serverId): array
     {
-        return Cache::rememberForever("pterodactyl_egg_{$serverId}_{$eggname}", function () use ($eggsAndNest, $eggname, $serverId) {
-            foreach ($eggsAndNest as $value) {
-                [$egg, $nest] = explode(PterodactylConfig::DELIMITER, $value);
-                $server = Server::find($serverId);
+        $egg = $this->eggsByName($eggsAndNest, $serverId)[$eggname] ?? null;
 
-                $response = Http::callApi($server, "nests/$nest/eggs/$egg");
-                if ($response->status() == 200) {
-                    $response = $response->toJson();
-                    if ($response->attributes->name === $eggname) {
-                        return [$egg, $nest];
-                    }
-                } else {
-                    //throw new \Exception($server->name.' : Egg '.$egg.' cannot be reached (check your application key permission) Statut code : '.$response->status());
-                }
+        return $egg === null ? [null, null] : explode(PterodactylConfig::DELIMITER, $egg);
+    }
+
+    /**
+     * Eggs of a product by name. The list is the one of these eggs only, and the name sent with an order is never
+     * part of the cache key. A list the panel did not answer for completely is only kept for a minute.
+     *
+     * @return array<string, string>
+     */
+    private function eggsByName(array $eggsAndNest, int $serverId): array
+    {
+        $key = 'pterodactyl_egg_names_'.$serverId.'_'.md5(implode(',', $eggsAndNest));
+        $cached = Cache::get($key);
+        if (is_array($cached)) {
+            return $cached;
+        }
+        $eggs = [];
+        $complete = true;
+        $server = Server::find($serverId);
+        foreach ($eggsAndNest as $value) {
+            [$egg, $nest] = explode(PterodactylConfig::DELIMITER, $value);
+            $response = Http::callApi($server, "nests/$nest/eggs/$egg");
+            if ($response->status() == 200 && isset($response->toJson()->attributes->name)) {
+                $eggs[$response->toJson()->attributes->name] ??= $value;
+            } elseif (! $response->isMissingOnPanel()) {
+                $complete = false;
             }
+        }
+        Cache::put($key, $eggs, $complete ? now()->addDay() : now()->addMinute());
 
-            return [null, null];
-        });
+        return $eggs;
     }
 
     protected function getConfig(int $productId)

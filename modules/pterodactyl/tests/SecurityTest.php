@@ -9,6 +9,7 @@
 
 namespace App\Modules\Pterodactyl\Tests;
 
+use App\DTO\Store\ProductDataDTO;
 use App\Events\Core\Service\ServiceDeliveryFailed;
 use App\Exceptions\ServiceDeliveryException;
 use App\Models\Account\Customer;
@@ -126,6 +127,54 @@ class SecurityTest extends TestCase
             ->assertSessionHas('success', __('pterodactyl::panel.reinstall_success'));
         $this->assertSame(7, $this->panelCalls('PATCH', '#/startup$#')[1]['body']['egg']);
         $this->assertCount(2, $this->panelCalls('POST', "#^application/servers/{$panelServer['id']}/reinstall$#"));
+    }
+
+    // ------------------------------------------------------------------ egg chosen with an order
+
+    public function test_an_order_only_accepts_the_eggs_of_its_own_product(): void
+    {
+        $basic = $this->product(['5---------1', '6---------1']);
+        $premium = $this->product(['7---------2', '8---------2']);
+        $data = fn (Product $product, string $egg) => (new PterodactylData)->parameters(new ProductDataDTO($product, [], ['eggname' => $egg]));
+
+        $this->assertEquals(['7', '2'], [$data($premium, 'Egg 7')['eggId'], $data($premium, 'Egg 7')['nestId']]);
+        $this->assertSame(['error' => __('pterodactyl::panel.egg_not_allowed')], $data($basic, 'Egg 7'), 'an egg resolved for another product');
+
+        $this->assertSame(['error' => __('pterodactyl::panel.egg_not_allowed')], $data($premium, 'Egg 5'));
+        $this->assertEquals('5', $data($basic, 'Egg 5')['eggId'], 'a name refused for a product stays available for the others');
+    }
+
+    public function test_an_egg_is_available_again_after_a_panel_error(): void
+    {
+        $product = $this->product(['5---------1', '6---------1']);
+        $data = fn () => (new PterodactylData)->parameters(new ProductDataDTO($product, [], ['eggname' => 'Egg 6']));
+        $this->panelAnswers = ['GET nests/1/eggs/6' => self::panelErrors()['too many requests'][0]];
+
+        $this->assertArrayHasKey('error', $data());
+        $this->assertSame(['Egg 5' => 'Egg 5'], (new PterodactylData)->getEggs(['5---------1', '6---------1'], $this->panel()->id, $product->id));
+
+        $this->panelAnswers = [];
+        $this->travel(2)->minutes();
+        $this->assertEquals('6', $data()['eggId']);
+        $this->assertSame(['Egg 5', 'Egg 6'], array_keys((new PterodactylData)->getEggs(['5---------1', '6---------1'], $this->panel()->id, $product->id)));
+
+        $this->panelCalls = [];
+        $data();
+        $this->assertSame([], $this->panelCalls, 'a complete list is kept');
+    }
+
+    public function test_a_delivery_refuses_an_egg_that_is_not_sold_with_the_product(): void
+    {
+        $service = $this->pendingService(Customer::factory()->create());
+        \DB::table('pterodactyl_configs')->where('product_id', $service->product_id)->update(['eggs' => json_encode(['5---------1', '6---------1'])]);
+
+        $service->update(['data' => ['eggname' => 'Egg 7', 'eggId' => '7', 'nestId' => '2']]);
+        $this->assertFalse((new PterodactylServerType)->createAccount($service->fresh())->success);
+        $this->assertCount(0, $this->panelCalls('POST', '#^application/servers$#'));
+
+        $service->update(['data' => ['eggname' => 'Egg 6', 'eggId' => 6, 'nestId' => 1]]);
+        $this->assertTrue((new PterodactylServerType)->createAccount($service->fresh())->success);
+        $this->assertEquals(6, $this->panelCalls('POST', '#^application/servers$#')[0]['body']['egg']);
     }
 
     // ------------------------------------------------------------------ service state

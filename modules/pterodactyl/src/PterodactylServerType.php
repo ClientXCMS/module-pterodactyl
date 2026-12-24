@@ -222,6 +222,9 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
         } else {
             $nestId = $data['nestId'] ?? '';
             $eggId = $data['eggId'] ?? '';
+            if (! in_array($eggId . PterodactylConfig::DELIMITER . $nestId, $eggs, true)) {
+                return new ServiceStateChangeDTO($service, false, __('pterodactyl::panel.egg_not_allowed'));
+            }
         }
         [$environment, $docker, $startup] = $this->getEnvFromNest($eggId, $nestId, $server, $service);
         $dto = new PterodactylConfigDTO($service, $user, $userAccount->id, $eggId, $nestId, $docker, $startup, $environment);
