@@ -41,7 +41,7 @@ class PterodactylResponse
     public function successful(bool $success = false)
     {
         if ($this->server->type === 'wisp' && $success) {
-            return $this->response->status() >= 200 && $this->response->status() < 300 && property_exists($this->toJson(), 'attributes');
+            return $this->response->status() >= 200 && $this->response->status() < 300 && isset($this->toJson()->attributes);
         }
 
         return $this->response->status() >= 200 && $this->response->status() < 300;
@@ -59,15 +59,15 @@ class PterodactylResponse
 
     public function formattedErrors()
     {
-        if ($this->toJson() == null) {
-            return 'Empty error';
-        }
-        return collect($this->toJson()->errors ?? [])->map(function ($error) {
+        $errors = collect($this->toJson()->errors ?? [])->map(function ($error) {
             if (is_array($error)) {
                 return $error[0];
             }
+
             return $error->detail ?? $error->code;
         })->implode(', ');
+
+        return $errors !== '' ? $errors : 'Unexpected answer from the panel (HTTP '.$this->status().')';
     }
 
     public function isExternalIdAlreadyUsed(): bool

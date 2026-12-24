@@ -322,7 +322,7 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
         }
         $server = PterodactylServerDTO::getServerFromExternalId($service);
         $serverResult = $server->changeDescription($service);
-        if ($serverResult->successful(true)) {
+        if ($serverResult->successful() && isset($serverResult->toJson()->attributes)) {
             return new ServiceStateChangeDTO($service, true, 'Server renewed');
         }
 

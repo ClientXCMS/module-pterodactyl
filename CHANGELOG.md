@@ -17,6 +17,11 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le pr
 - Le lien du panel remis au client utilise la même adresse que les appels du module.
 - Un panel qui ne répond pas en HTTPS donne, au test de connexion, un message traduit qui indique quoi vérifier.
 
+### Corrigé
+
+- Un renouvellement est annoncé réussi quand le panel renvoie le serveur mis à jour. Sinon, l'équipe voit la raison et peut le relancer depuis la fiche du service (ClientXCMS 2.18).
+- Une réponse inattendue du panel donne un message avec son statut HTTP, aussi pour le module Wisp.
+
 ### Après la mise à jour
 
 - Jouer les migrations juste après la mise à jour, et mettre à jour le module PteroBox en même temps s'il est installé.

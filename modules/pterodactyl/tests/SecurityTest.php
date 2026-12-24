@@ -20,6 +20,7 @@ use App\Models\Store\Product;
 use App\Modules\Pterodactyl\PterodactylServerType;
 use Database\Seeders\AdminSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Http;
@@ -52,6 +53,9 @@ class SecurityTest extends TestCase
 
     private int $nextId = 100;
 
+    /** @var array<string, \Closure> answers that replace those of the fake panel, by method and path */
+    private array $panelAnswers = [];
+
     /** Tables created inside the transaction would end it, and every test would migrate the whole database again. */
     public function beginDatabaseTransaction()
     {
@@ -65,6 +69,7 @@ class SecurityTest extends TestCase
         $loader = require base_path('vendor/autoload.php');
         $loader->addPsr4('App\\Modules\\Pterodactyl\\', base_path('modules/pterodactyl/src'));
         $this->app->register(\App\Modules\Pterodactyl\PterodactylServiceProvider::class);
+        Http::preventStrayRequests();
         $this->fakePanel();
     }
 
@@ -132,6 +137,45 @@ class SecurityTest extends TestCase
             ->assertSessionHas('error', __('client.alerts.service_suspended'));
 
         $this->assertNoPanelWrite();
+    }
+
+    // ------------------------------------------------------------------ renewal
+
+    /** Answers of the panel to a renewal that it does not apply. */
+    public static function unconfirmedRenewals(): array
+    {
+        return [
+            'refusal' => [fn () => Http::response(['errors' => [['code' => 'ValidationException', 'detail' => 'The user is invalid.']]], 422), 'The user is invalid.'],
+            'refusal that describes the server' => [fn () => Http::response(['object' => 'server', 'attributes' => ['id' => 1]], 409), 'HTTP 409'],
+            'error page' => [fn () => Http::response('<html>Bad gateway</html>', 502), 'HTTP 502'],
+            'page instead of the server' => [fn () => Http::response('<html>Maintenance</html>'), 'HTTP 200'],
+            'no answer' => [fn () => throw new ConnectionException('Connection timed out'), 'Connection timed out'],
+        ];
+    }
+
+    #[DataProvider('unconfirmedRenewals')]
+    public function test_a_renewal_that_the_panel_does_not_confirm_is_kept_and_can_be_sent_again(\Closure $answer, string $reason): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create(), ['5---------1'], ['description' => 'Exp: 01/01/26']);
+        $service->forceFill(['billing' => 'monthly', 'expires_at' => now()->addDays(3)])->saveQuietly();
+        foreach (["PATCH servers/{$panelServer['id']}/details", "GET servers/external/{$service->id}"] as $call) {
+            $this->panelAnswers = [$call => $answer];
+            $this->panelCalls = [];
+            $service->fresh()->renew();
+
+            $stored = $service->fresh();
+            $this->assertSame(['monthly'], $stored->refusedServerRenewal()['billings'] ?? null, $call);
+            if ($reason !== 'HTTP 200' || str_starts_with($call, 'PATCH')) {
+                $this->assertStringContainsString($reason, $stored->refusedServerRenewal()['message'], $call);
+            }
+
+            $this->panelAnswers = [];
+            $this->assertTrue($stored->retryServerRenewal()->success);
+            $this->assertEquals($stored->expires_at, $service->fresh()->expires_at);
+            $sent = $this->panelCalls('PATCH', '#/details$#');
+            $this->assertCount(1, array_unique($sent, SORT_REGULAR));
+            $this->assertSame('Exp: '.$stored->expires_at->format('d/m/y'), $sent[0]['body']['description']);
+        }
     }
 
     // ------------------------------------------------------------------ access control
@@ -479,6 +523,9 @@ class SecurityTest extends TestCase
             [$api, $path, $query] = [$m[1], rtrim($m[2], '/'), urldecode($parts['query'] ?? '')];
             $body = json_decode($request->body(), true) ?: [];
             $this->panelCalls[] = ['method' => $request->method(), 'api' => $api, 'path' => $path, 'query' => $query, 'body' => $body];
+            if (isset($this->panelAnswers[$request->method().' '.$path])) {
+                return $this->panelAnswers[$request->method().' '.$path]();
+            }
             if ($api === 'client') {
                 if ($request->method() === 'POST' && preg_match('#^servers/[^/]+/power$#', $path)) {
                     return Http::response('', 204);
