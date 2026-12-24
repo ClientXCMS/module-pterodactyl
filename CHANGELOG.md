@@ -8,6 +8,7 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le pr
 
 ### Modifié
 
+- La métadonnée de serveur `accept_unencrypted_connection` est réservée aux administrateurs complets dans l'éditeur, avec une version de ClientXCMS qui gère les clés réservées.
 - Avec une version de ClientXCMS qui masque les mots de passe dans l'historique des courriels, la copie archivée du courriel de livraison ne contient plus celui du panel.
 
 ### Corrigé

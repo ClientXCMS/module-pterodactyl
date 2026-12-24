@@ -466,6 +466,17 @@ class SecurityTest extends TestCase
         Notification::assertSentTo($new, PterodactylMail::class);
     }
 
+    // ------------------------------------------------------------------ connection to the panel
+
+    public function test_only_a_full_administrator_accepts_an_unencrypted_connection(): void
+    {
+        if (! method_exists(app('extension'), 'addReservedMetadataKeys')) {
+            $this->markTestSkipped('This version of ClientXCMS has no reserved metadata keys.');
+        }
+        $this->assertTrue(\App\Models\Metadata::isReserved('accept_unencrypted_connection', Server::class));
+        $this->assertFalse(\App\Models\Metadata::isReserved('note', Server::class));
+    }
+
     // ------------------------------------------------------------------ mail with the access to the panel
 
     public function test_the_mail_gives_the_password_and_its_archived_copy_hides_it(): void
