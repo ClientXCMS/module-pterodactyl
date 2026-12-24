@@ -9,6 +9,7 @@
 
 namespace App\Modules\Pterodactyl\Tests;
 
+use App\Events\Core\Service\ServiceDeliveryFailed;
 use App\Exceptions\ServiceDeliveryException;
 use App\Models\Account\Customer;
 use App\Models\Account\CustomerAccountAccess;
@@ -28,6 +29,7 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Laravel\Sanctum\Sanctum;
@@ -184,6 +186,170 @@ class SecurityTest extends TestCase
             $this->assertCount(1, array_unique($sent, SORT_REGULAR));
             $this->assertSame('Exp: '.$stored->expires_at->format('d/m/y'), $sent[0]['body']['description']);
         }
+    }
+
+    // ------------------------------------------------------------------ suspension and end of a service
+
+    public static function panelErrors(): array
+    {
+        return [
+            'too many requests' => [fn () => Http::response(['errors' => [['code' => 'ThrottleRequestsException', 'detail' => 'Too Many Attempts.']]], 429)],
+            'error page' => [fn () => Http::response('<html>Bad gateway</html>', 502)],
+            'page instead of the server' => [fn () => Http::response('<html>Maintenance</html>')],
+            'address without a panel' => [fn () => Http::response('<html>Not found</html>', 404)],
+            'no answer' => [fn () => throw new ConnectionException('Connection timed out')],
+        ];
+    }
+
+    #[DataProvider('panelErrors')]
+    public function test_a_panel_error_is_not_announced_as_a_suspension_or_an_end(\Closure $answer): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create());
+        $this->panelAnswers = ["GET servers/external/{$service->id}" => $answer];
+
+        $this->assertFalse($service->suspend()->success);
+        $this->assertFalse($service->fresh()->expire()->success);
+
+        $this->assertSame('active', $service->fresh()->status);
+        $this->assertNoPanelWrite();
+
+        $this->panelAnswers = [];
+        $this->assertTrue($service->fresh()->suspend()->success);
+        $this->assertTrue($this->panelServers[$panelServer['id']]['suspended']);
+        $this->assertTrue($service->fresh()->expire()->success);
+        $this->assertArrayNotHasKey($panelServer['id'], $this->panelServers);
+    }
+
+    public function test_a_suspension_or_a_deletion_refused_by_the_panel_is_not_announced_as_done(): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create());
+        foreach (['too many requests', 'error page', 'page instead of the server', 'no answer'] as $error) {
+            $answer = self::panelErrors()[$error][0];
+            $this->panelAnswers = ["POST servers/{$panelServer['id']}/suspend" => $answer, "DELETE servers/{$panelServer['id']}" => $answer];
+
+            $this->assertFalse($service->fresh()->suspend()->success, $error);
+            $this->assertFalse($service->fresh()->expire()->success, $error);
+            $this->assertSame('active', $service->fresh()->status, $error);
+        }
+    }
+
+    public function test_a_server_deleted_on_the_panel_does_not_block_the_suspension_or_the_end_of_its_service(): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create());
+        $service->update(['data' => ['server_id' => $panelServer['id']]]);
+        $this->panelServers = [];
+
+        $this->assertTrue($service->suspend()->success);
+        Event::fake([ServiceDeliveryFailed::class]);
+        $this->assertFalse($service->fresh()->unsuspend()->success);
+        Event::assertDispatched(ServiceDeliveryFailed::class);
+        $this->assertSame('suspended', $service->fresh()->status);
+        $this->assertTrue($service->fresh()->expire()->success);
+        $this->assertSame('expired', $service->fresh()->status);
+    }
+
+    public function test_a_server_that_lost_its_external_id_is_still_suspended_and_ended(): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create(), ['5---------1'], ['external_id' => null]);
+        $service->update(['data' => ['server_id' => $panelServer['id']]]);
+
+        $this->assertTrue($service->suspend()->success);
+        $this->assertTrue($this->panelServers[$panelServer['id']]['suspended']);
+        $this->assertTrue($service->fresh()->unsuspend()->success);
+        $this->assertFalse($this->panelServers[$panelServer['id']]['suspended']);
+        $this->assertTrue($service->fresh()->expire()->success);
+
+        $this->assertArrayNotHasKey($panelServer['id'], $this->panelServers);
+        $this->assertSame('expired', $service->fresh()->status);
+    }
+
+    public static function doubtfulServers(): array
+    {
+        return [
+            'external ID of another service' => [['external_id' => '999999'], true, null],
+            'other owner' => [['external_id' => null], true, self::OTHER_EMAIL],
+            'ID of the server never recorded' => [['external_id' => null], false, null],
+        ];
+    }
+
+    #[DataProvider('doubtfulServers')]
+    public function test_a_server_that_may_not_be_the_one_of_the_service_is_left_and_not_announced_as_ended(array $server, bool $recorded, ?string $owner): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create(), ['5---------1'], $server);
+        if ($recorded) {
+            $service->update(['data' => ['server_id' => $panelServer['id']]]);
+        }
+        if ($owner !== null) {
+            $this->panelServers[$panelServer['id']]['user'] = $this->addPanelUser($owner)['id'];
+        }
+
+        $this->assertFalse($service->fresh()->suspend()->success);
+        $this->assertFalse($service->fresh()->expire()->success);
+
+        $this->assertSame('active', $service->fresh()->status);
+        $this->assertStringContainsString('external ID', $service->fresh()->delivery_errors);
+        $this->assertNoPanelWrite();
+    }
+
+    #[DataProvider('panelErrors')]
+    public function test_a_panel_error_on_the_recorded_server_is_not_taken_for_a_deleted_server(\Closure $answer): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create(), ['5---------1'], ['external_id' => null]);
+        $service->update(['data' => ['server_id' => $panelServer['id']]]);
+        $this->panelAnswers = ["GET servers/{$panelServer['id']}" => $answer];
+
+        $this->assertFalse($service->fresh()->suspend()->success);
+        $this->assertFalse($service->fresh()->expire()->success);
+        $this->assertSame('active', $service->fresh()->status);
+    }
+
+    public function test_a_service_that_was_never_delivered_can_be_ended(): void
+    {
+        $service = $this->pendingService(Customer::factory()->create());
+
+        $this->assertTrue($service->expire()->success);
+        $this->assertSame('expired', $service->fresh()->status);
+    }
+
+    public static function changedAccounts(): array
+    {
+        return [
+            'server recorded at the delivery' => [true, null],
+            'account linked to the customer' => [false, 'CLIENTXCMS-'],
+        ];
+    }
+
+    #[DataProvider('changedAccounts')]
+    public function test_the_server_follows_its_service_after_the_customer_changed_the_email_of_the_panel_account(bool $recorded, ?string $prefix): void
+    {
+        $owner = Customer::factory()->create();
+        $account = $this->addPanelUser($owner->email, $prefix === null ? null : $prefix.str_pad($owner->id, 5));
+        [$service, $panelServer] = $this->makeService($owner);
+        if ($recorded) {
+            $service->update(['data' => ['server_id' => $panelServer['id']]]);
+        }
+        $this->panelUsers[$account['id']]['email'] = 'changed@example.org';
+
+        $this->assertTrue($service->suspend()->success);
+        $this->assertTrue($this->panelServers[$panelServer['id']]['suspended']);
+        $this->assertTrue($service->fresh()->unsuspend()->success);
+        $this->assertFalse($this->panelServers[$panelServer['id']]['suspended']);
+        $this->assertTrue($service->fresh()->expire()->success);
+
+        $this->assertArrayNotHasKey($panelServer['id'], $this->panelServers);
+        $this->assertCount(0, $this->panelCalls('POST', '#^application/users$#'), 'no second account is created');
+    }
+
+    public function test_the_server_of_somebody_else_with_the_same_external_id_is_left_alone(): void
+    {
+        $service = $this->pendingService(Customer::factory()->create());
+        $foreign = $this->addPanelServer($this->addPanelUser(self::OTHER_EMAIL, 'CLIENTXCMS-99999')['id'], ['external_id' => (string) $service->id]);
+
+        $this->assertFalse($service->suspend()->success);
+        $this->assertFalse($service->fresh()->expire()->success);
+
+        $this->assertNoPanelWrite();
+        $this->assertArrayHasKey($foreign['id'], $this->panelServers);
     }
 
     // ------------------------------------------------------------------ client API
@@ -502,6 +668,7 @@ class SecurityTest extends TestCase
         $this->assertSame($account['id'], $details[0]['body']['user']);
         $this->assertSame((string) $service->id, $details[0]['body']['external_id']);
         $this->assertSame('CLIENTXCMS-'.str_pad($customer->id, 5), $this->panelUsers[$account['id']]['external_id']);
+        $this->assertSame($panelServer['id'], $service->fresh()->data['server_id']);
         $this->assertCount(0, $this->panelCalls('POST', '#^application/users$#'));
     }
 
@@ -747,8 +914,16 @@ class SecurityTest extends TestCase
 
             return $this->notFound();
         }
-        if (preg_match('#^servers/(\d+)(?:/(build|details|startup|reinstall))?$#', $path, $m) && isset($this->panelServers[$m[1]])) {
+        if (preg_match('#^servers/(\d+)(?:/(build|details|startup|reinstall|suspend|unsuspend))?$#', $path, $m) && isset($this->panelServers[$m[1]])) {
             $id = (int) $m[1];
+            if ($method === 'DELETE') {
+                unset($this->panelServers[$id]);
+
+                return Http::response('', 204);
+            }
+            if (in_array($m[2] ?? null, ['suspend', 'unsuspend'], true)) {
+                $this->panelServers[$id]['suspended'] = $m[2] === 'suspend';
+            }
             if ($method === 'POST') {
                 return Http::response('', 204);
             }

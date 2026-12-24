@@ -14,6 +14,7 @@ use App\Contracts\Provisioning\ImportServiceInterface;
 use App\Contracts\Provisioning\ServerTypeInterface;
 use App\DTO\Provisioning\ServiceStateChangeDTO;
 use App\Events\GameHostingChangedEvent;
+use App\Exceptions\ExternalApiException;
 use App\Exceptions\ProductConfigNotFoundException;
 use App\Exceptions\ServiceDeliveryException;
 use App\Models\Account\Customer;
@@ -47,13 +48,16 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
             return new ServiceStateChangeDTO($service, true, 'No server found for service ' . $service->id);
         }
         try {
-            $server = PterodactylServerDTO::getServerFromExternalId($service);
+            $server = PterodactylServerDTO::findDelivered($service);
+            if ($server === null) {
+                return new ServiceStateChangeDTO($service, true, 'the server already deleted');
+            }
+            $serverResult = $server->suspend($service);
         } catch (\Exception $e) {
-            return new ServiceStateChangeDTO($service, true, 'the server already deleted');
+            // The server may still be running: the cron tries again.
+            return new ServiceStateChangeDTO($service, false, 'Error while suspending server : ' . $e->getMessage());
         }
-        $server = PterodactylServerDTO::getServerFromExternalId($service);
-        $serverResult = $server->suspend($service);
-        if ($serverResult->successful()) {
+        if ($serverResult->isAccepted()) {
             return new ServiceStateChangeDTO($service, true, 'Server suspended');
         }
 
@@ -136,9 +140,13 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
         if ($service->server == null) {
             return new ServiceStateChangeDTO($service, true, 'No server found for service ' . $service->id);
         }
-        $server = PterodactylServerDTO::getServerFromExternalId($service);
+        $server = PterodactylServerDTO::findDelivered($service);
+        if ($server === null) {
+            // An exception, not a refusal: the core tells the staff about it, also after the payment of a late renewal.
+            throw new ExternalApiException('The server no longer exists on the panel');
+        }
         $serverResult = $server->unsuspend($service);
-        if ($serverResult->successful()) {
+        if ($serverResult->isAccepted()) {
             return new ServiceStateChangeDTO($service, true, 'Server unsuspended');
         }
 
@@ -156,10 +164,10 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
         if ($service->server == null) {
             return new ServiceStateChangeDTO($service, true, 'No server found for service ' . $service->id);
         }
-        $server = PterodactylServerDTO::getServerFromExternalId($service);
-        $serverResult = $server->delete($service);
-        if ($serverResult->successful()) {
-            if (array_key_exists('domain_subdomain', $service->data) && app('extension')->extensionIsEnabled('cloudflaresubdomains')) {
+        $server = PterodactylServerDTO::findDelivered($service);
+        $serverResult = $server?->delete($service);
+        if ($serverResult === null || $serverResult->isAccepted() || $serverResult->isMissingOnPanel()) {
+            if (isset($service->data['domain_subdomain']) && app('extension')->extensionIsEnabled('cloudflaresubdomains')) {
                 event(new GameHostingChangedEvent($service, 'expired', $service->data['domain_subdomain']));
             }
             return new ServiceStateChangeDTO($service, true, 'Server terminated');

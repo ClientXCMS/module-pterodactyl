@@ -70,6 +70,18 @@ class PterodactylResponse
         return $errors !== '' ? $errors : 'Unexpected answer from the panel (HTTP '.$this->status().')';
     }
 
+    /** The panel answers an action with an empty body or JSON: any other page comes from something in front of it. */
+    public function isAccepted(): bool
+    {
+        return $this->successful() && (trim($this->response->body()) === '' || $this->toJson() !== null);
+    }
+
+    /** A 404 that is not written by the panel comes from a wrong address, not from a missing server. */
+    public function isMissingOnPanel(): bool
+    {
+        return $this->status() === 404 && isset($this->toJson()->errors);
+    }
+
     public function isExternalIdAlreadyUsed(): bool
     {
         $errors = ['The external id field has already been taken', 'The external id has already been taken.'];

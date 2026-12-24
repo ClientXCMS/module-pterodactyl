@@ -169,6 +169,87 @@ class PterodactylServerDTO
         throw new ExternalApiException($serverResult->formattedErrors());
     }
 
+    /**
+     * The server delivered for the service, for what the staff and the crons do with it (suspension, end of the
+     * service...). It is found by the external ID that ClientXCMS gave it, even when the customer has changed the
+     * e-mail address of the panel account since. The actions of a customer use getServerFromExternalId().
+     *
+     * A server that lost its external ID on the panel is still found by the ID recorded at the delivery.
+     *
+     * @return self|null null when the panel confirms that the server does not exist
+     *
+     * @throws ExternalApiException when the panel gives any other answer
+     */
+    public static function findDelivered(Service $service): ?PterodactylServerDTO
+    {
+        $serverResult = Http::callApi($service->server, "servers/external/{$service->id}?include=allocations,utilization");
+        if ($serverResult->successful() && isset($serverResult->toJson()->attributes)) {
+            $server = new self($serverResult->toJson()->attributes);
+            if (! $server->isDeliveredTo($service)) {
+                throw new ExternalApiException("the server {$service->id} does not belong to the customer #{$service->customer_id}");
+            }
+
+            return $server;
+        }
+        if ($serverResult->isMissingOnPanel()) {
+            return self::findRecorded($service);
+        }
+        throw new ExternalApiException($serverResult->formattedErrors());
+    }
+
+    /**
+     * No server has the external ID of the service: it may be deleted, or its external ID was emptied or changed on
+     * the panel. It is used only when nothing says that it belongs to another customer or to another service.
+     */
+    private static function findRecorded(Service $service): ?PterodactylServerDTO
+    {
+        $recorded = (int) ($service->data['server_id'] ?? 0);
+        if ($recorded === 0) {
+            if ($service->isPending() || $service->getMetadata('awaiting_delivery') === '1') {
+                return null;
+            }
+            throw new ExternalApiException("no server has the external ID {$service->id} on the panel, and the service does not know the ID of its server: set this external ID on the server, or end the service by hand if the server no longer exists");
+        }
+        $serverResult = Http::callApi($service->server, "servers/{$recorded}?include=allocations,utilization");
+        if ($serverResult->isMissingOnPanel()) {
+            return null;
+        }
+        if (! $serverResult->successful() || ! isset($serverResult->toJson()->attributes)) {
+            throw new ExternalApiException($serverResult->formattedErrors());
+        }
+        $server = new self($serverResult->toJson()->attributes);
+        if ($server->id !== $recorded || ! empty($server->externalId) || ! $server->isOwnedByCustomerOf($service)) {
+            throw new ExternalApiException("the server #{$recorded} delivered for the service {$service->id} now has another external ID or another owner on the panel: set its external ID to {$service->id} if it is still the server of this service");
+        }
+
+        return $server;
+    }
+
+    /**
+     * A panel shared with another ClientXCMS may hold a server with the same external ID: the server is the one
+     * recorded at the delivery, or its owner is the panel account of the customer.
+     */
+    private function isDeliveredTo(Service $service): bool
+    {
+        if ((int) ($service->data['server_id'] ?? 0) === $this->id) {
+            return true;
+        }
+
+        return $this->isOwnedByCustomerOf($service);
+    }
+
+    private function isOwnedByCustomerOf(Service $service): bool
+    {
+        $owner = Http::callApi($service->server, PterodactylAccountDTO::ENDPOINT.'/'.(int) $this->attributes->user);
+        if (! $owner->successful() || ! isset($owner->toJson()->attributes)) {
+            throw new ExternalApiException($owner->formattedErrors());
+        }
+        $account = $owner->toJson()->attributes;
+
+        return PterodactylAccountDTO::isExternalIdOf($account->external_id ?? null, $service->customer)
+            || strtolower($account->email) === strtolower($service->customer->email);
+    }
+
     public function power(Service $service, string $power)
     {
         return Http::callApi($service->server, "servers/{$this->identifier}/power", ['signal' => $power], 'POST', true, 'client');

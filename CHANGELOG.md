@@ -4,6 +4,15 @@ Toutes les modifications notables du module Pterodactyl sont consignées ici.
 
 Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le projet adhère au [versionnage sémantique](https://semver.org/lang/fr/).
 
+## [Non publié]
+
+### Corrigé
+
+- Une suspension n'est annoncée réussie que si le panel l'a acceptée, ou si le serveur n'existe plus. Une erreur du panel donne un échec, et la tâche planifiée recommence.
+- La suspension, la réactivation et la fin d'un service agissent sur le serveur livré, même quand le client a changé l'adresse e-mail de son compte sur le panel.
+- Un service dont le serveur n'existe plus sur le panel peut arriver à son terme.
+- Un serveur qui a perdu son identifiant externe sur le panel est retrouvé par le numéro enregistré à la livraison ou à l'importation, si son propriétaire est bien le client. En cas de doute (autre propriétaire, autre identifiant externe, numéro inconnu), la suspension et la fin du service échouent avec la raison au lieu d'être annoncées réussies.
+
 ## [1.4.2] - 2026-12-25
 
 ### Ajouté
