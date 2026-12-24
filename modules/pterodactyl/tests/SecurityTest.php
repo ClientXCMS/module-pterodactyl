@@ -36,7 +36,9 @@ use Tests\TestCase;
  */
 class SecurityTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase {
+        beginDatabaseTransaction as private beginTestTransaction;
+    }
 
     const PANEL_HOST = 'panel.pterodactyl.test';
 
@@ -50,9 +52,11 @@ class SecurityTest extends TestCase
 
     private int $nextId = 100;
 
-    protected function afterRefreshingDatabase()
+    /** Tables created inside the transaction would end it, and every test would migrate the whole database again. */
+    public function beginDatabaseTransaction()
     {
         Artisan::call('migrate', ['--path' => base_path('modules/pterodactyl/database/migrations'), '--realpath' => true, '--force' => true]);
+        $this->beginTestTransaction();
     }
 
     protected function setUp(): void

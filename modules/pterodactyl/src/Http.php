@@ -10,10 +10,14 @@
 namespace App\Modules\Pterodactyl;
 
 use App\Models\Provisioning\Server;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 use RuntimeException;
 
 class Http
 {
+    public const UNENCRYPTED_CONNECTION_KEY = 'accept_unencrypted_connection';
+
     public static function callApi(
         ?Server $server = null,
         string $endpoint = '',
@@ -28,13 +32,8 @@ class Http
                 throw new RuntimeException('No Pterodactyl server found');
             }
         }
-        $ip = $server->hostname;
-        $url = $ip;
-        if (! str_starts_with($ip, 'http') && ! str_starts_with($ip, 'https')) {
-            $url = ($server->port == 443 ? 'https' : 'http').'://'.$url;
-        }
-        
-        $url .= "/api/$type/".$endpoint;
+        self::warnAboutPlainHttp($server);
+        $url = self::baseUrl($server)."/api/$type/".$endpoint;
         try {
             $response = \Illuminate\Support\Facades\Http::withHeaders([
                 'Authorization' => 'Bearer '.($type === 'application' ? $server->password : $server->username),
@@ -52,5 +51,38 @@ class Http
         }
 
         return new PterodactylResponse($response, $server);
+    }
+
+    /**
+     * HTTPS on the server port, unless the address was entered with its own scheme: it is then the full address of the panel.
+     * A server that accepts HTTP is reached at its address without the port, as it was before HTTPS became the default.
+     */
+    public static function baseUrl(Server $server): string
+    {
+        $address = rtrim((string) $server->hostname, '/');
+        if (preg_match('#^https?://#i', $address)) {
+            return $address;
+        }
+        if (filter_var($server->getMetadata(self::UNENCRYPTED_CONNECTION_KEY), FILTER_VALIDATE_BOOL)) {
+            return 'http://'.$address;
+        }
+        $url = 'https://'.$address;
+        if (in_array((int) $server->port, [0, 443], true) || parse_url($url, PHP_URL_PORT)) {
+            return $url;
+        }
+
+        return preg_replace('#^https://[^/]+#', '$0:'.(int) $server->port, $url);
+    }
+
+    public static function usesPlainHttp(Server $server): bool
+    {
+        return stripos(self::baseUrl($server), 'http://') === 0;
+    }
+
+    private static function warnAboutPlainHttp(Server $server): void
+    {
+        if ($server->exists && self::usesPlainHttp($server) && Cache::add('pterodactyl-http-warning-'.$server->id, true, now()->addDay())) {
+            Log::warning('[Pterodactyl] Server #'.$server->id.' is reached over HTTP. Set its HTTPS port, then remove http:// from its address and its "'.self::UNENCRYPTED_CONNECTION_KEY.'" metadata.');
+        }
     }
 }

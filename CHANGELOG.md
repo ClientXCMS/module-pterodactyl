@@ -1,0 +1,23 @@
+# Journal des modifications
+
+Toutes les modifications notables du module Pterodactyl sont consignées ici.
+
+Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le projet adhère au [versionnage sémantique](https://semver.org/lang/fr/).
+
+## [1.4.1] - 2026-12-24
+
+### Ajouté
+
+- Réglage par serveur : la métadonnée `accept_unencrypted_connection` à `true` accepte de joindre le panel en HTTP. Les serveurs déjà enregistrés avec un port autre que 443 et une adresse sans `http://` ni `https://`, jusque-là joints en HTTP, la reçoivent à la migration et continuent de fonctionner. Leur adresse ne change pas.
+- Un panel joint en HTTP est signalé une fois par jour dans le journal, et par le test de connexion.
+
+### Modifié
+
+- Le panel est joint en HTTPS par défaut, sur le port du serveur. Une adresse saisie avec `http://` ou `https://` est utilisée telle quelle.
+- Le lien du panel remis au client utilise la même adresse que les appels du module.
+- Un panel qui ne répond pas en HTTPS donne, au test de connexion, un message traduit qui indique quoi vérifier.
+
+### Après la mise à jour
+
+- Jouer les migrations juste après la mise à jour, et mettre à jour le module PteroBox en même temps s'il est installé.
+- Pour chaque serveur cité dans le journal : installer un certificat sur le panel, indiquer son port HTTPS, puis retirer la métadonnée.
