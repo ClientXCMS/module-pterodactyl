@@ -29,6 +29,7 @@ use App\Modules\Pterodactyl\Models\PterodactylConfig;
 use App\Modules\Wisp\Models\WispConfig;
 use App\Modules\Wisp\WispMail;
 use GuzzleHttp\Psr7\Response as ResponseGuzzle;
+use Illuminate\Notifications\Notification;
 
 class PterodactylServerType extends AbstractServerType implements ServerTypeInterface
 {
@@ -266,9 +267,18 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
         if ($service->server == null) {
             return new ServiceStateChangeDTO($service, true, 'No server found for service ' . $service->id);
         }
-        $server = PterodactylServerDTO::getServerFromExternalId($service);
-        $serverResult = $server->changeOwner($service, $customer);
+        $server = PterodactylServerDTO::findDelivered($service);
+        if ($server === null) {
+            return new ServiceStateChangeDTO($service, false, 'The server no longer exists on the panel');
+        }
+        $userAccount = PterodactylAccountDTO::getUserAccount($customer, $service->server, $service);
+        $serverResult = $server->giveTo($service, $userAccount);
         if ($serverResult->successful(true)) {
+            if ($userAccount->password !== null) {
+                // The account was created, or received a new password, for this server.
+                $customer->notify($this->accountMail($service, $server, $userAccount));
+            }
+
             return new ServiceStateChangeDTO($service, true, 'Server owner changed');
         }
 
@@ -342,14 +352,14 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
 
     protected function sendEmail(Service $service, PterodactylServerDTO $server, PterodactylAccountDTO $userAccount): void
     {
-        if ($service->type == 'wisp') {
-            if (class_exists(WispMail::class)) {
-                $service->customer->notify(new WispMail($server->getAddresses(), $userAccount, $server->getServerUrl($service->server)));
+        $service->customer->notify($this->accountMail($service, $server, $userAccount));
+    }
 
-                return;
-            }
-        }
-        $service->customer->notify(new PterodactylMail($server->getAddresses(), $userAccount, $server->getServerUrl($service->server)));
+    private function accountMail(Service $service, PterodactylServerDTO $server, PterodactylAccountDTO $userAccount): Notification
+    {
+        $mail = $service->type == 'wisp' && class_exists(WispMail::class) ? WispMail::class : PterodactylMail::class;
+
+        return new $mail($server->getAddresses(), $userAccount, $server->getServerUrl($service->server));
     }
 
     protected static function getConfigClass(Product $product): string

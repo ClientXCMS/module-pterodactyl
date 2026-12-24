@@ -8,6 +8,7 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le pr
 
 ### Corrigé
 
+- Un service transféré à un autre client donne son serveur au compte de ce client sur le panel. Si ce compte est créé pour l'occasion, le client reçoit ses accès par courriel.
 - L'egg choisi à la commande est cherché parmi ceux du produit, puis vérifié à la livraison. Une erreur passagère du panel ne rend plus un egg indisponible jusqu'au vidage du cache.
 - Une suspension n'est annoncée réussie que si le panel l'a acceptée, ou si le serveur n'existe plus. Une erreur du panel donne un échec, et la tâche planifiée recommence.
 - La suspension, la réactivation et la fin d'un service agissent sur le serveur livré, même quand le client a changé l'adresse e-mail de son compte sur le panel.

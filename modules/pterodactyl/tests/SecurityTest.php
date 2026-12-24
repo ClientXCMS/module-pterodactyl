@@ -21,6 +21,7 @@ use App\Models\Provisioning\Service;
 use App\Models\Store\Group;
 use App\Models\Store\Product;
 use App\Modules\Pterodactyl\PterodactylData;
+use App\Modules\Pterodactyl\PterodactylMail;
 use App\Modules\Pterodactyl\PterodactylServerType;
 use App\Services\Provisioning\ClientServiceFields;
 use Database\Seeders\AdminSeeder;
@@ -33,6 +34,7 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Notification;
 use Laravel\Sanctum\Sanctum;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
@@ -399,6 +401,41 @@ class SecurityTest extends TestCase
 
         $this->assertNoPanelWrite();
         $this->assertArrayHasKey($foreign['id'], $this->panelServers);
+    }
+
+    // ------------------------------------------------------------------ change of customer
+
+    public function test_a_server_moves_to_the_panel_account_of_its_new_customer(): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create(), ['5---------1'], ['description' => 'Exp: 01/01/26']);
+        $service->forceFill(['expires_at' => now()->addMonth()])->saveQuietly();
+        Notification::fake();
+        $new = Customer::factory()->create(['id' => 5000]); // no account of the fake panel has this ID yet
+        $account = $this->addPanelUser($new->email, 'CLIENTXCMS-'.str_pad($new->id, 5));
+        $this->makeService($new);
+        // an account of the panel whose own ID is the one of the customer in ClientXCMS
+        $this->panelUsers[$new->id] = ['id' => $new->id, 'email' => 'stranger@example.org', 'external_id' => null] + $account;
+
+        $result = (new PterodactylServerType)->changeCustomer($service->fresh(), $new);
+
+        $this->assertTrue($result->success, $result->message);
+        $details = $this->panelCalls('PATCH', "#^application/servers/{$panelServer['id']}/details$#");
+        $this->assertCount(1, $details);
+        $this->assertSame($account['id'], $details[0]['body']['user']);
+        $this->assertSame((string) $service->id, $details[0]['body']['external_id']);
+        Notification::assertNothingSent();
+    }
+
+    public function test_a_new_customer_without_a_panel_account_receives_one_with_its_access(): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create());
+        Notification::fake();
+        $new = Customer::factory()->create();
+
+        $this->assertTrue((new PterodactylServerType)->changeCustomer($service, $new)->success);
+
+        $this->assertSame($this->panelUserByEmail($new->email)['id'], $this->panelServers[$panelServer['id']]['user']);
+        Notification::assertSentTo($new, PterodactylMail::class);
     }
 
     // ------------------------------------------------------------------ client API
@@ -975,6 +1012,9 @@ class SecurityTest extends TestCase
             }
             if ($method === 'POST') {
                 return Http::response('', 204);
+            }
+            if ($method === 'PATCH' && ($m[2] ?? null) === 'details') {
+                $this->panelServers[$id] = array_merge($this->panelServers[$id], array_intersect_key($body, ['name' => 1, 'user' => 1, 'description' => 1]));
             }
             if ($method === 'PATCH' && ($m[2] ?? null) === 'startup') {
                 $this->panelServers[$id]['egg'] = $body['egg'] ?? $this->panelServers[$id]['egg'];

@@ -367,20 +367,22 @@ class PterodactylServerDTO
 
     public function changeOwner(Service $service, \App\Models\Account\Customer $customer)
     {
-        $server = $service->server;
-        $serverData = PterodactylServerDTO::getServerFromExternalId($service);
-        $serverId = $serverData->id;
+        return $this->giveTo($service, PterodactylAccountDTO::getUserAccount($customer, $service->server, $service));
+    }
+
+    /** Moves the server to another account of the panel. */
+    public function giveTo(Service $service, PterodactylAccountDTO $account)
+    {
         $data = [
             'external_id' => (string) $service->id,
-            'name' => $serverData->attributes->name,
-            'user' => $customer->id,
-            'description' => 'Exp: ' . $service->expires_at->format('d/m/y'),
+            'name' => $this->attributes->name,
+            'user' => $account->id,
         ];
-        if (empty($serverData->attributes->description)) {
-            unset($data['description']);
+        if (! empty($this->attributes->description)) {
+            $data['description'] = $service->expires_at === null ? $this->attributes->description : 'Exp: ' . $service->expires_at->format('d/m/y');
         }
 
-        return Http::callApi($server, 'servers/' . $serverId . '/details', $data, 'PATCH');
+        return Http::callApi($service->server, 'servers/' . $this->id . '/details', $data, 'PATCH');
     }
 
     public function upgrade(Service $service, PterodactylConfig $config)
