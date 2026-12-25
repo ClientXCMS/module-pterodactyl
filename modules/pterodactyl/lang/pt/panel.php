@@ -21,4 +21,9 @@ return [
     'startup_error' => 'Erro durante a atualização de inicialização:',
     'build_error' => 'Erro durante a atualização da compilação:',
     'reinstall_failed' => 'Configuração modificada mas erro durante a reinstalação:',
+    'permissions' => [
+        'connect' => 'Conectar-se ao painel :panel',
+        'reinstall' => 'Reinstalar o servidor :panel',
+        'power' => 'Iniciar, parar e reiniciar o servidor :panel',
+    ],
 ];

@@ -21,4 +21,9 @@ return [
     'startup_error' => '启动更新时出错：',
     'build_error' => '构建更新时出错：',
     'reinstall_failed' => '配置已修改，但重新安装时出错：',
+    'permissions' => [
+        'connect' => '连接到 :panel 面板',
+        'reinstall' => '重新安装 :panel 服务器',
+        'power' => '启动、停止和重启 :panel 服务器',
+    ],
 ];

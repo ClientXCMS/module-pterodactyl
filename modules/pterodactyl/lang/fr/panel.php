@@ -21,4 +21,9 @@ return [
     'startup_error' => 'Erreur lors de la mise à jour startup : ',
     'build_error' => 'Erreur lors de la mise à jour build : ',
     'reinstall_failed' => 'Configuration modifiée mais erreur lors de la réinstallation : ',
+    'permissions' => [
+        'connect' => 'Se connecter au panel :panel',
+        'reinstall' => 'Réinstaller le serveur :panel',
+        'power' => 'Démarrer, arrêter et redémarrer le serveur :panel',
+    ],
 ];

@@ -11,18 +11,26 @@ namespace App\Modules\Pterodactyl\Tests;
 
 use App\Exceptions\ServiceDeliveryException;
 use App\Models\Account\Customer;
+use App\Models\Account\CustomerAccountAccess;
 use App\Models\Admin\Admin;
 use App\Models\Admin\Permission;
 use App\Models\Provisioning\Server;
 use App\Models\Provisioning\Service;
 use App\Models\Store\Group;
 use App\Models\Store\Product;
+use App\Modules\Pterodactyl\PterodactylData;
 use App\Modules\Pterodactyl\PterodactylServerType;
+use App\Services\Provisioning\ClientServiceFields;
 use Database\Seeders\AdminSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
+use Illuminate\Log\Events\MessageLogged;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Laravel\Sanctum\Sanctum;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
@@ -36,7 +44,9 @@ use Tests\TestCase;
  */
 class SecurityTest extends TestCase
 {
-    use RefreshDatabase;
+    use RefreshDatabase {
+        beginDatabaseTransaction as private beginTestTransaction;
+    }
 
     const PANEL_HOST = 'panel.pterodactyl.test';
 
@@ -50,9 +60,14 @@ class SecurityTest extends TestCase
 
     private int $nextId = 100;
 
-    protected function afterRefreshingDatabase()
+    /** @var array<string, \Closure> answers that replace those of the fake panel, by method and path */
+    private array $panelAnswers = [];
+
+    /** Tables created inside the transaction would end it, and every test would migrate the whole database again. */
+    public function beginDatabaseTransaction()
     {
         Artisan::call('migrate', ['--path' => base_path('modules/pterodactyl/database/migrations'), '--realpath' => true, '--force' => true]);
+        $this->beginTestTransaction();
     }
 
     protected function setUp(): void
@@ -61,6 +76,8 @@ class SecurityTest extends TestCase
         $loader = require base_path('vendor/autoload.php');
         $loader->addPsr4('App\\Modules\\Pterodactyl\\', base_path('modules/pterodactyl/src'));
         $this->app->register(\App\Modules\Pterodactyl\PterodactylServiceProvider::class);
+        $this->app['router']->getRoutes()->refreshNameLookups();
+        Http::preventStrayRequests();
         $this->fakePanel();
     }
 
@@ -130,6 +147,71 @@ class SecurityTest extends TestCase
         $this->assertNoPanelWrite();
     }
 
+    // ------------------------------------------------------------------ renewal
+
+    /** Answers of the panel to a renewal that it does not apply. */
+    public static function unconfirmedRenewals(): array
+    {
+        return [
+            'refusal' => [fn () => Http::response(['errors' => [['code' => 'ValidationException', 'detail' => 'The user is invalid.']]], 422), 'The user is invalid.'],
+            'refusal that describes the server' => [fn () => Http::response(['object' => 'server', 'attributes' => ['id' => 1]], 409), 'HTTP 409'],
+            'error page' => [fn () => Http::response('<html>Bad gateway</html>', 502), 'HTTP 502'],
+            'page instead of the server' => [fn () => Http::response('<html>Maintenance</html>'), 'HTTP 200'],
+            'no answer' => [fn () => throw new ConnectionException('Connection timed out'), 'Connection timed out'],
+        ];
+    }
+
+    #[DataProvider('unconfirmedRenewals')]
+    public function test_a_renewal_that_the_panel_does_not_confirm_is_kept_and_can_be_sent_again(\Closure $answer, string $reason): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create(), ['5---------1'], ['description' => 'Exp: 01/01/26']);
+        $service->forceFill(['billing' => 'monthly', 'expires_at' => now()->addDays(3)])->saveQuietly();
+        foreach (["PATCH servers/{$panelServer['id']}/details", "GET servers/external/{$service->id}"] as $call) {
+            $this->panelAnswers = [$call => $answer];
+            $this->panelCalls = [];
+            $service->fresh()->renew();
+
+            $stored = $service->fresh();
+            $this->assertSame(['monthly'], $stored->refusedServerRenewal()['billings'] ?? null, $call);
+            if ($reason !== 'HTTP 200' || str_starts_with($call, 'PATCH')) {
+                $this->assertStringContainsString($reason, $stored->refusedServerRenewal()['message'], $call);
+            }
+
+            $this->panelAnswers = [];
+            $this->assertTrue($stored->retryServerRenewal()->success);
+            $this->assertEquals($stored->expires_at, $service->fresh()->expires_at);
+            $sent = $this->panelCalls('PATCH', '#/details$#');
+            $this->assertCount(1, array_unique($sent, SORT_REGULAR));
+            $this->assertSame('Exp: '.$stored->expires_at->format('d/m/y'), $sent[0]['body']['description']);
+        }
+    }
+
+    // ------------------------------------------------------------------ client API
+
+    public function test_the_client_api_returns_the_declared_fields_of_a_service_and_no_access_to_the_panel(): void
+    {
+        if (! class_exists(ClientServiceFields::class)) {
+            $this->markTestSkipped('The client API reads the declared fields from ClientXCMS 2.18.');
+        }
+        $undeclared = [];
+        Log::listen(function (MessageLogged $event) use (&$undeclared) {
+            if ($event->message === ClientServiceFields::UNDECLARED) {
+                $undeclared = $event->context['fields'];
+            }
+        });
+        $owner = Customer::factory()->create();
+        [$service] = $this->makeService($owner);
+        $data = ['eggId' => '5', 'nestId' => '1', 'eggname' => 'Egg 5', 'domain_subdomain' => 'play.games.example', 'server_id' => 9000];
+        $service->forceFill(['data' => $data])->saveQuietly();
+        Sanctum::actingAs($owner, ['client-api']);
+
+        $response = $this->getJson('/api/client/services/'.$service->id)->assertOk()
+            ->assertDontSee('ptlc_CLIENT_KEY')->assertDontSee('ptla_APPLICATION_KEY')->assertDontSee(self::PANEL_HOST);
+
+        $this->assertEquals(['eggname' => 'Egg 5', 'domain_subdomain' => 'play.games.example'], Arr::only($response->json('data.data'), (new PterodactylData)->clientFields()));
+        $this->assertEqualsCanonicalizing(['eggId', 'nestId', 'server_id'], $undeclared);
+    }
+
     // ------------------------------------------------------------------ access control
 
     public function test_a_visitor_or_another_customer_cannot_power_or_reinstall(): void
@@ -173,6 +255,110 @@ class SecurityTest extends TestCase
         $this->actingAs($this->staff([Permission::MANAGE_SERVICES]), 'admin')->post("/pterodactyl/power/{$service->id}/stop")
             ->assertSessionHas('success', __('client.alerts.power_success'));
         $this->assertSame(['signal' => 'stop'], $this->panelCalls('POST', '#^client/servers/[^/]+/power$#')[0]['body']);
+    }
+
+    // ------------------------------------------------------------------ tabs shared with a sub-user
+
+    public static function tabPermissions(): array
+    {
+        return [
+            'no permission' => [[], []],
+            'every permission of the core' => [CustomerAccountAccess::PERMISSIONS, []],
+            'connection' => [['pterodactyl.panel.connect'], ['connect']],
+            'reinstallation' => [['pterodactyl.panel.reinstall'], ['reinstall']],
+        ];
+    }
+
+    #[DataProvider('tabPermissions')]
+    public function test_a_sub_user_only_reaches_the_tabs_that_the_owner_shared(array $permissions, array $shared): void
+    {
+        $owner = Customer::factory()->create();
+        [$service, $panelServer] = $this->makeService($owner);
+        $this->actingAs($this->createSubUser($owner, ['service.show', ...$permissions]), 'web');
+
+        $page = $this->get(route('front.services.show', $service))->assertOk();
+        foreach (['connect' => 302, 'reinstall' => 200] as $tab => $opened) {
+            $visible = in_array($tab, $shared, true);
+            $visible ? $page->assertSee($this->tab($service, $tab)) : $page->assertDontSee($this->tab($service, $tab));
+            $this->get($this->tab($service, $tab))->assertStatus($visible ? $opened : 404);
+        }
+        $this->get(route('front.services.status', ['service' => $service, 'panel' => 1, 'tab' => 'reinstall']))->assertStatus(in_array('reinstall', $shared, true) ? 200 : 404);
+        $this->assertNoPanelWrite();
+
+        $reinstall = $this->post("/pterodactyl/change-egg/{$service->id}", ['egg_id' => '5']);
+        in_array('reinstall', $shared, true) ? $reinstall->assertSessionHas('success', __('pterodactyl::panel.reinstall_success')) : $reinstall->assertNotFound();
+        $this->assertCount(in_array('reinstall', $shared, true) ? 1 : 0, $this->panelCalls('POST', "#^application/servers/{$panelServer['id']}/reinstall$#"));
+    }
+
+    public static function powerPermissions(): array
+    {
+        return [
+            'every permission of the core' => [CustomerAccountAccess::PERMISSIONS, false],
+            'every tab' => [['pterodactyl.panel.connect', 'pterodactyl.panel.reinstall'], false],
+            'power' => [['pterodactyl.power'], true],
+        ];
+    }
+
+    #[DataProvider('powerPermissions')]
+    public function test_a_sub_user_powers_the_server_once_the_owner_shared_it(array $permissions, bool $shared): void
+    {
+        $owner = Customer::factory()->create();
+        [$service] = $this->makeService($owner);
+        $this->actingAs($this->createSubUser($owner, ['service.show', ...$permissions]), 'web');
+
+        $page = $this->get(route('front.services.show', $service))->assertOk()->assertSee(__('provisioning.memory'));
+        foreach (['stop', 'restart'] as $power) {
+            $url = route('pterodactyl.power', ['service' => $service, 'power' => $power]);
+            $shared ? $page->assertSee($url) : $page->assertDontSee($url);
+            $answer = $this->post($url);
+            $shared ? $answer->assertSessionHas('success', __('client.alerts.power_success')) : $answer->assertNotFound();
+        }
+
+        $this->assertCount($shared ? 2 : 0, $this->panelCalls('POST', '#^client/servers/[^/]+/power$#'));
+        $this->actingAs($owner, 'web')->get(route('front.services.show', $service))->assertOk()->assertSee(route('pterodactyl.power', ['service' => $service, 'power' => 'stop']));
+    }
+
+    public function test_the_owner_and_the_staff_open_every_tab(): void
+    {
+        $owner = Customer::factory()->create();
+        [$service] = $this->makeService($owner);
+
+        $this->actingAs($owner, 'web')->get($this->tab($service, 'reinstall'))->assertOk();
+        $this->get($this->tab($service, 'connect'))->assertRedirectContains(self::PANEL_HOST);
+        auth('web')->logout();
+        $this->actingAs($this->staff([Permission::SHOW_SERVICES]), 'admin');
+        $this->get(route('admin.services.tab', ['service' => $service, 'tab' => 'reinstall']))->assertOk();
+        $this->get(route('admin.services.tab', ['service' => $service, 'tab' => 'connect']))->assertRedirectContains(self::PANEL_HOST);
+    }
+
+    public function test_the_owner_can_share_every_tab_and_the_power_under_a_label_in_each_language(): void
+    {
+        $owner = Customer::factory()->create();
+        [$service] = $this->makeService($owner);
+        $panel = $service->productType()->panel();
+        $this->actingAs($owner, 'web');
+        $permissions = array_column($panel->tabs($service), 'permission');
+
+        $this->assertSame(['pterodactyl.panel.connect', 'pterodactyl.panel.reinstall'], $permissions);
+        $permissions[] = 'pterodactyl.power';
+        if (method_exists($owner, 'shareableServicePermissions')) {
+            $this->assertSame([], array_diff($permissions, $owner->shareableServicePermissions()));
+        }
+        foreach (array_map('basename', glob(base_path('modules/pterodactyl/lang/*'), GLOB_ONLYDIR)) as $locale) {
+            foreach (['connect', 'reinstall', 'power'] as $key) {
+                $this->assertTrue(app('translator')->hasForLocale('pterodactyl::panel.permissions.'.$key, $locale), "$key, $locale");
+            }
+            app()->setLocale($locale);
+            $this->assertSame($permissions, array_keys($panel->permissions()));
+            foreach ($panel->permissions() as $label) {
+                $this->assertStringContainsString('Pterodactyl', $label, $locale);
+            }
+        }
+    }
+
+    private function tab(Service $service, string $tab): string
+    {
+        return route('front.services.tab', ['service' => $service->id, 'tab' => $tab]);
     }
 
     // ------------------------------------------------------------------ panel account bound by e-mail
@@ -475,6 +661,9 @@ class SecurityTest extends TestCase
             [$api, $path, $query] = [$m[1], rtrim($m[2], '/'), urldecode($parts['query'] ?? '')];
             $body = json_decode($request->body(), true) ?: [];
             $this->panelCalls[] = ['method' => $request->method(), 'api' => $api, 'path' => $path, 'query' => $query, 'body' => $body];
+            if (isset($this->panelAnswers[$request->method().' '.$path])) {
+                return $this->panelAnswers[$request->method().' '.$path]();
+            }
             if ($api === 'client') {
                 if ($request->method() === 'POST' && preg_match('#^servers/[^/]+/power$#', $path)) {
                     return Http::response('', 204);

@@ -21,4 +21,9 @@ return [
     'startup_error' => 'Fehler beim Start-Update:',
     'build_error' => 'Fehler beim Build-Update:',
     'reinstall_failed' => 'Konfiguration geändert, aber Fehler bei Neuinstallation:',
+    'permissions' => [
+        'connect' => 'Mit dem :panel-Panel verbinden',
+        'reinstall' => 'Den :panel-Server neu installieren',
+        'power' => 'Den :panel-Server starten, stoppen und neu starten',
+    ],
 ];

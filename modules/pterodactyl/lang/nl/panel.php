@@ -21,4 +21,9 @@ return [
     'startup_error' => 'Fout tijdens opstartupdate:',
     'build_error' => 'Fout tijdens build-update:',
     'reinstall_failed' => 'Configuratie gewijzigd maar fout tijdens herinstallatie:',
+    'permissions' => [
+        'connect' => 'Verbinden met het :panel-paneel',
+        'reinstall' => 'De :panel-server opnieuw installeren',
+        'power' => 'De :panel-server starten, stoppen en herstarten',
+    ],
 ];

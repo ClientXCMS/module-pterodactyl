@@ -65,6 +65,11 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
         try {
             $server = new Server;
             $server->fill($params);
+            // The stored server is only known from the request of the connection test: its connection setting applies to the copy.
+            $storedId = request()->input('server_id');
+            if (is_scalar($storedId) && $stored = Server::find($storedId)) {
+                $server->setRelation('metadata', $stored->metadata);
+            }
 
             $response = Http::callApi($server, 'servers', [], 'POST')->getResponse();
             $body = $response->json();
@@ -97,10 +102,18 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
                 $errorMessage = implode(', ', $errorMessages);
                 $response = new ResponseGuzzle(500, [], $errorMessage);
             } else {
-                $response = new ResponseGuzzle(200, [], 'Application & Client : Success');
+                $message = 'Application & Client : Success';
+                if (Http::usesPlainHttp($server)) {
+                    $message .= '. '.__('pterodactyl::messages.http_connection_warning', ['key' => Http::UNENCRYPTED_CONNECTION_KEY]);
+                }
+                $response = new ResponseGuzzle(200, [], $message);
             }
         } catch (\Exception $e) {
-            $response = new ResponseGuzzle(500, [], $e->getMessage());
+            $message = $e->getMessage();
+            if (str_contains($message, 'cURL error 35')) {
+                $message = __('pterodactyl::messages.https_unavailable').' ('.$message.')';
+            }
+            $response = new ResponseGuzzle(500, [], $message);
             if ($e instanceof \GuzzleHttp\Exception\RequestException) {
                 $response = $e->getResponse();
                 if ($response == null) {
@@ -309,7 +322,7 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
         }
         $server = PterodactylServerDTO::getServerFromExternalId($service);
         $serverResult = $server->changeDescription($service);
-        if ($serverResult->successful(true)) {
+        if ($serverResult->successful() && isset($serverResult->toJson()->attributes)) {
             return new ServiceStateChangeDTO($service, true, 'Server renewed');
         }
 

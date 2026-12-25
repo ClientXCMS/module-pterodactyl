@@ -93,10 +93,7 @@ class PterodactylServerDTO
 
     public function getServerUrl(Server $server): string
     {
-        $schema = $server->port == 443 ? 'https://' : 'http://';
-        $ip = $server->hostname;
-
-        return sprintf('%s%s/server/%s', $schema, $ip, $this->identifier);
+        return Http::baseUrl($server).'/server/'.$this->identifier;
     }
 
     public function getUtilization(Server $server)
@@ -241,7 +238,7 @@ class PterodactylServerDTO
         if (empty($ssoKey)) {
             return $this->getServerUrl($server);
         }
-        $response = \Http::get("https://" . $server->hostname . '/sso-clientxcms', [
+        $response = \Http::get(preg_replace('#^http://#i', 'https://', Http::baseUrl($server)).'/sso-clientxcms', [
             'sso_secret' => $ssoKey,
             'user_id' => $this->attributes->user,
         ]);
