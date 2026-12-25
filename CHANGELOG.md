@@ -12,11 +12,11 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le pr
 
 ### Modifié
 
-- Un sous-utilisateur ne voit un onglet que si le propriétaire lui en a donné la permission. Avant ClientXCMS 2.18, qui permet ce partage, les onglets restent au propriétaire et à l'équipe.
+- Un sous-utilisateur ne voit un onglet que si le propriétaire lui en a donné la permission. Sur ClientXCMS 2.17, qui ne permet pas ce partage, un sous-utilisateur n'a plus accès aux onglets : ils restent au propriétaire et à l'équipe.
 
 ### Après la mise à jour
 
-- Partager ces permissions, depuis l'espace client, avec les sous-utilisateurs qui se servaient des onglets.
+- Sur ClientXCMS 2.18, chaque propriétaire partage de nouveau les onglets avec ses sous-utilisateurs, depuis l'espace client : « Se connecter au panel » et « Réinstaller le serveur ».
 - Mettre à jour le module Wisp (1.1.1) en même temps s'il est installé.
 
 ## [1.4.1] - 2026-12-24
