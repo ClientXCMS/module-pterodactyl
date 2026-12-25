@@ -24,5 +24,6 @@ return [
     'permissions' => [
         'connect' => '连接到 :panel 面板',
         'reinstall' => '重新安装 :panel 服务器',
+        'power' => '启动、停止和重启 :panel 服务器',
     ],
 ];

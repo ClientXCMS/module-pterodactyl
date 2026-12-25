@@ -24,5 +24,6 @@ return [
     'permissions' => [
         'connect' => 'Se connecter au panel :panel',
         'reinstall' => 'Réinstaller le serveur :panel',
+        'power' => 'Démarrer, arrêter et redémarrer le serveur :panel',
     ],
 ];

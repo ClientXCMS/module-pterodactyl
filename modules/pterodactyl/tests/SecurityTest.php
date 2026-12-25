@@ -290,6 +290,34 @@ class SecurityTest extends TestCase
         $this->assertCount(in_array('reinstall', $shared, true) ? 1 : 0, $this->panelCalls('POST', "#^application/servers/{$panelServer['id']}/reinstall$#"));
     }
 
+    public static function powerPermissions(): array
+    {
+        return [
+            'every permission of the core' => [CustomerAccountAccess::PERMISSIONS, false],
+            'every tab' => [['pterodactyl.panel.connect', 'pterodactyl.panel.reinstall'], false],
+            'power' => [['pterodactyl.power'], true],
+        ];
+    }
+
+    #[DataProvider('powerPermissions')]
+    public function test_a_sub_user_powers_the_server_once_the_owner_shared_it(array $permissions, bool $shared): void
+    {
+        $owner = Customer::factory()->create();
+        [$service] = $this->makeService($owner);
+        $this->actingAs($this->createSubUser($owner, ['service.show', ...$permissions]), 'web');
+
+        $page = $this->get(route('front.services.show', $service))->assertOk()->assertSee(__('provisioning.memory'));
+        foreach (['stop', 'restart'] as $power) {
+            $url = route('pterodactyl.power', ['service' => $service, 'power' => $power]);
+            $shared ? $page->assertSee($url) : $page->assertDontSee($url);
+            $answer = $this->post($url);
+            $shared ? $answer->assertSessionHas('success', __('client.alerts.power_success')) : $answer->assertNotFound();
+        }
+
+        $this->assertCount($shared ? 2 : 0, $this->panelCalls('POST', '#^client/servers/[^/]+/power$#'));
+        $this->actingAs($owner, 'web')->get(route('front.services.show', $service))->assertOk()->assertSee(route('pterodactyl.power', ['service' => $service, 'power' => 'stop']));
+    }
+
     public function test_the_owner_and_the_staff_open_every_tab(): void
     {
         $owner = Customer::factory()->create();
@@ -303,7 +331,7 @@ class SecurityTest extends TestCase
         $this->get(route('admin.services.tab', ['service' => $service, 'tab' => 'connect']))->assertRedirectContains(self::PANEL_HOST);
     }
 
-    public function test_the_owner_can_share_every_tab_under_a_label_in_each_language(): void
+    public function test_the_owner_can_share_every_tab_and_the_power_under_a_label_in_each_language(): void
     {
         $owner = Customer::factory()->create();
         [$service] = $this->makeService($owner);
@@ -312,12 +340,14 @@ class SecurityTest extends TestCase
         $permissions = array_column($panel->tabs($service), 'permission');
 
         $this->assertSame(['pterodactyl.panel.connect', 'pterodactyl.panel.reinstall'], $permissions);
+        $permissions[] = 'pterodactyl.power';
         if (method_exists($owner, 'shareableServicePermissions')) {
             $this->assertSame([], array_diff($permissions, $owner->shareableServicePermissions()));
         }
         foreach (array_map('basename', glob(base_path('modules/pterodactyl/lang/*'), GLOB_ONLYDIR)) as $locale) {
-            $this->assertTrue(app('translator')->hasForLocale('pterodactyl::panel.permissions.connect', $locale), $locale);
-            $this->assertTrue(app('translator')->hasForLocale('pterodactyl::panel.permissions.reinstall', $locale), $locale);
+            foreach (['connect', 'reinstall', 'power'] as $key) {
+                $this->assertTrue(app('translator')->hasForLocale('pterodactyl::panel.permissions.'.$key, $locale), "$key, $locale");
+            }
             app()->setLocale($locale);
             $this->assertSame($permissions, array_keys($panel->permissions()));
             foreach ($panel->permissions() as $label) {

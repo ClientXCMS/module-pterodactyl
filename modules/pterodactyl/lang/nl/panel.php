@@ -24,5 +24,6 @@ return [
     'permissions' => [
         'connect' => 'Verbinden met het :panel-paneel',
         'reinstall' => 'De :panel-server opnieuw installeren',
+        'power' => 'De :panel-server starten, stoppen en herstarten',
     ],
 ];

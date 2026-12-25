@@ -69,6 +69,7 @@ class PterodactylPanel extends AbstractPanelProvisioning
         return [
             $this->uuid.'.panel.connect' => __('pterodactyl::panel.permissions.connect', $panel),
             $this->uuid.'.panel.reinstall' => __('pterodactyl::panel.permissions.reinstall', $panel),
+            $this->uuid.'.power' => __('pterodactyl::panel.permissions.power', $panel),
         ];
     }
 

@@ -81,6 +81,7 @@
         </div>
     @endif
 </div>
+@if (\App\Modules\Pterodactyl\PterodactylPanel::allows($service, $uuid.'.power'))
 <div class="mt-2">
     <div class="flex mt-2">
         @if ($server->isOffline($utilization))
@@ -106,4 +107,4 @@
         @endif
     </div>
 </div>
-
+@endif

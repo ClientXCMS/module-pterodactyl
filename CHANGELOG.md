@@ -8,11 +8,12 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le pr
 
 ### Ajouté
 
-- Le propriétaire d'un service partage avec un sous-utilisateur, depuis l'espace client, « Se connecter au panel » et « Réinstaller le serveur » (ClientXCMS 2.18). Vaut aussi pour le module Wisp.
+- Le propriétaire d'un service partage avec un sous-utilisateur, depuis l'espace client, « Se connecter au panel », « Réinstaller le serveur » et « Démarrer, arrêter et redémarrer le serveur » (ClientXCMS 2.18). Vaut aussi pour le module Wisp.
 
 ### Modifié
 
 - Un sous-utilisateur ne voit un onglet que si le propriétaire lui en a donné la permission. Sur ClientXCMS 2.17, qui ne permet pas ce partage, un sous-utilisateur n'a plus accès aux onglets : ils restent au propriétaire et à l'équipe.
+- Les boutons d'alimentation s'affichent pour un sous-utilisateur qui en a reçu la permission.
 
 ### Après la mise à jour
 
