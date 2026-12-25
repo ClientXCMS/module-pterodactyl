@@ -27,7 +27,7 @@ class PterodactylPanel extends AbstractPanelProvisioning
      */
     public function tabs(Service $service): array
     {
-        return [
+        $tabs = [
             new ProvisioningTabDTO([
                 'title' => __('provisioning.connect'),
                 'permission' => $this->uuid.'.panel.connect',
@@ -43,6 +43,32 @@ class PterodactylPanel extends AbstractPanelProvisioning
                 'uuid' => 'reinstall',
                 'active' => true,
             ]),
+        ];
+
+        return array_values(array_filter($tabs, fn (ProvisioningTabDTO $tab) => self::allows($service, $tab->permission)));
+    }
+
+    public static function allows(Service $service, string $permission): bool
+    {
+        return auth('admin')->check() || (bool) auth('web')->user()?->hasServicePermission($service, $permission);
+    }
+
+    /** A customer gets the same answer for a tab that does not exist and for one that was not shared with them. */
+    public function getTab(Service $service, string $uuid): ?ProvisioningTabDTO
+    {
+        $tab = parent::getTab($service, $uuid);
+        abort_if($tab === null && ! auth('admin')->check(), 404);
+
+        return $tab;
+    }
+
+    public function permissions(): array
+    {
+        $panel = ['panel' => ucfirst($this->uuid)];
+
+        return [
+            $this->uuid.'.panel.connect' => __('pterodactyl::panel.permissions.connect', $panel),
+            $this->uuid.'.panel.reinstall' => __('pterodactyl::panel.permissions.reinstall', $panel),
         ];
     }
 

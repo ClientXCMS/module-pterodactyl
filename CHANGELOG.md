@@ -4,6 +4,21 @@ Toutes les modifications notables du module Pterodactyl sont consignées ici.
 
 Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le projet adhère au [versionnage sémantique](https://semver.org/lang/fr/).
 
+## [1.4.2] - 2026-12-25
+
+### Ajouté
+
+- Le propriétaire d'un service partage avec un sous-utilisateur, depuis l'espace client, « Se connecter au panel » et « Réinstaller le serveur » (ClientXCMS 2.18). Vaut aussi pour le module Wisp.
+
+### Modifié
+
+- Un sous-utilisateur ne voit un onglet que si le propriétaire lui en a donné la permission. Avant ClientXCMS 2.18, qui permet ce partage, les onglets restent au propriétaire et à l'équipe.
+
+### Après la mise à jour
+
+- Partager ces permissions, depuis l'espace client, avec les sous-utilisateurs qui se servaient des onglets.
+- Mettre à jour le module Wisp (1.1.1) en même temps s'il est installé.
+
 ## [1.4.1] - 2026-12-24
 
 ### Ajouté

@@ -34,7 +34,7 @@ class PterodactylController extends \App\Http\Controllers\Controller
 
     public function changeEgg(Service $service)
     {
-        $this->ensureCanManage($service, 'pterodactyl.changeegg');
+        $this->ensureCanManage($service, 'pterodactyl.panel.reinstall');
         abort_if($service->type != 'pterodactyl', 404);
         if (! $service->isActivated()) {
             \Session::flash('error', __('client.alerts.service_suspended'));

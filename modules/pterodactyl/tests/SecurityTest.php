@@ -11,6 +11,7 @@ namespace App\Modules\Pterodactyl\Tests;
 
 use App\Exceptions\ServiceDeliveryException;
 use App\Models\Account\Customer;
+use App\Models\Account\CustomerAccountAccess;
 use App\Models\Admin\Admin;
 use App\Models\Admin\Permission;
 use App\Models\Provisioning\Server;
@@ -75,6 +76,7 @@ class SecurityTest extends TestCase
         $loader = require base_path('vendor/autoload.php');
         $loader->addPsr4('App\\Modules\\Pterodactyl\\', base_path('modules/pterodactyl/src'));
         $this->app->register(\App\Modules\Pterodactyl\PterodactylServiceProvider::class);
+        $this->app['router']->getRoutes()->refreshNameLookups();
         Http::preventStrayRequests();
         $this->fakePanel();
     }
@@ -253,6 +255,80 @@ class SecurityTest extends TestCase
         $this->actingAs($this->staff([Permission::MANAGE_SERVICES]), 'admin')->post("/pterodactyl/power/{$service->id}/stop")
             ->assertSessionHas('success', __('client.alerts.power_success'));
         $this->assertSame(['signal' => 'stop'], $this->panelCalls('POST', '#^client/servers/[^/]+/power$#')[0]['body']);
+    }
+
+    // ------------------------------------------------------------------ tabs shared with a sub-user
+
+    public static function tabPermissions(): array
+    {
+        return [
+            'no permission' => [[], []],
+            'every permission of the core' => [CustomerAccountAccess::PERMISSIONS, []],
+            'connection' => [['pterodactyl.panel.connect'], ['connect']],
+            'reinstallation' => [['pterodactyl.panel.reinstall'], ['reinstall']],
+        ];
+    }
+
+    #[DataProvider('tabPermissions')]
+    public function test_a_sub_user_only_reaches_the_tabs_that_the_owner_shared(array $permissions, array $shared): void
+    {
+        $owner = Customer::factory()->create();
+        [$service, $panelServer] = $this->makeService($owner);
+        $this->actingAs($this->createSubUser($owner, ['service.show', ...$permissions]), 'web');
+
+        $page = $this->get(route('front.services.show', $service))->assertOk();
+        foreach (['connect' => 302, 'reinstall' => 200] as $tab => $opened) {
+            $visible = in_array($tab, $shared, true);
+            $visible ? $page->assertSee($this->tab($service, $tab)) : $page->assertDontSee($this->tab($service, $tab));
+            $this->get($this->tab($service, $tab))->assertStatus($visible ? $opened : 404);
+        }
+        $this->get(route('front.services.status', ['service' => $service, 'panel' => 1, 'tab' => 'reinstall']))->assertStatus(in_array('reinstall', $shared, true) ? 200 : 404);
+        $this->assertNoPanelWrite();
+
+        $reinstall = $this->post("/pterodactyl/change-egg/{$service->id}", ['egg_id' => '5']);
+        in_array('reinstall', $shared, true) ? $reinstall->assertSessionHas('success', __('pterodactyl::panel.reinstall_success')) : $reinstall->assertNotFound();
+        $this->assertCount(in_array('reinstall', $shared, true) ? 1 : 0, $this->panelCalls('POST', "#^application/servers/{$panelServer['id']}/reinstall$#"));
+    }
+
+    public function test_the_owner_and_the_staff_open_every_tab(): void
+    {
+        $owner = Customer::factory()->create();
+        [$service] = $this->makeService($owner);
+
+        $this->actingAs($owner, 'web')->get($this->tab($service, 'reinstall'))->assertOk();
+        $this->get($this->tab($service, 'connect'))->assertRedirectContains(self::PANEL_HOST);
+        auth('web')->logout();
+        $this->actingAs($this->staff([Permission::SHOW_SERVICES]), 'admin');
+        $this->get(route('admin.services.tab', ['service' => $service, 'tab' => 'reinstall']))->assertOk();
+        $this->get(route('admin.services.tab', ['service' => $service, 'tab' => 'connect']))->assertRedirectContains(self::PANEL_HOST);
+    }
+
+    public function test_the_owner_can_share_every_tab_under_a_label_in_each_language(): void
+    {
+        $owner = Customer::factory()->create();
+        [$service] = $this->makeService($owner);
+        $panel = $service->productType()->panel();
+        $this->actingAs($owner, 'web');
+        $permissions = array_column($panel->tabs($service), 'permission');
+
+        $this->assertSame(['pterodactyl.panel.connect', 'pterodactyl.panel.reinstall'], $permissions);
+        if (method_exists($owner, 'shareableServicePermissions')) {
+            $this->assertSame([], array_diff($permissions, $owner->shareableServicePermissions()));
+        }
+        foreach (array_map('basename', glob(base_path('modules/pterodactyl/lang/*'), GLOB_ONLYDIR)) as $locale) {
+            $this->assertTrue(app('translator')->hasForLocale('pterodactyl::panel.permissions.connect', $locale), $locale);
+            $this->assertTrue(app('translator')->hasForLocale('pterodactyl::panel.permissions.reinstall', $locale), $locale);
+            app()->setLocale($locale);
+            $this->assertSame($permissions, array_keys($panel->permissions()));
+            foreach ($panel->permissions() as $label) {
+                $this->assertStringContainsString('Pterodactyl', $label, $locale);
+            }
+        }
+    }
+
+    private function tab(Service $service, string $tab): string
+    {
+        return route('front.services.tab', ['service' => $service->id, 'tab' => $tab]);
     }
 
     // ------------------------------------------------------------------ panel account bound by e-mail
