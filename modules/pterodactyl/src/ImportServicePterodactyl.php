@@ -44,6 +44,9 @@ class ImportServicePterodactyl implements \App\Contracts\Provisioning\ImportServ
             if ($response->status() != 200) {
                 throw new ExternalApiException($response->toJson()->errors[0]->detail);
             }
+            // As a delivery does: the server is still known if it loses its external ID on the panel.
+            $service->data = ['server_id' => (int) $serverId] + ($service->data ?? []);
+            $service->save();
 
             return new ServiceStateChangeDTO($service, true, 'Service imported successfully');
         } catch (ExternalApiException|ServiceDeliveryException $e) {

@@ -9,16 +9,22 @@
 
 namespace App\Modules\Pterodactyl\Tests;
 
+use App\DTO\Store\ProductDataDTO;
+use App\Events\Core\Service\ServiceDeliveryFailed;
 use App\Exceptions\ServiceDeliveryException;
 use App\Models\Account\Customer;
 use App\Models\Account\CustomerAccountAccess;
+use App\Models\Account\EmailMessage;
 use App\Models\Admin\Admin;
+use App\Models\Admin\EmailTemplate;
 use App\Models\Admin\Permission;
 use App\Models\Provisioning\Server;
 use App\Models\Provisioning\Service;
 use App\Models\Store\Group;
 use App\Models\Store\Product;
+use App\Modules\Pterodactyl\DTO\PterodactylAccountDTO;
 use App\Modules\Pterodactyl\PterodactylData;
+use App\Modules\Pterodactyl\PterodactylMail;
 use App\Modules\Pterodactyl\PterodactylServerType;
 use App\Services\Provisioning\ClientServiceFields;
 use Database\Seeders\AdminSeeder;
@@ -28,8 +34,10 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Notification;
 use Laravel\Sanctum\Sanctum;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
@@ -126,6 +134,79 @@ class SecurityTest extends TestCase
         $this->assertCount(2, $this->panelCalls('POST', "#^application/servers/{$panelServer['id']}/reinstall$#"));
     }
 
+    #[DataProvider('startupAnswers')]
+    public function test_the_values_of_the_egg_variables_are_not_logged(?int $refusal): void
+    {
+        $owner = Customer::factory()->create();
+        [$service, $panelServer] = $this->makeService($owner, ['5---------1'], ['egg' => 42, 'container' => ['startup' => './start', 'image' => 'img', 'installed' => 1, 'environment' => ['LICENSE' => 'cfxk_private']]]);
+        if ($refusal !== null) {
+            $this->panelAnswers = ["PATCH servers/{$panelServer['id']}/startup" => fn () => Http::response(['errors' => [['code' => 'x', 'detail' => 'refused', 'meta' => ['value' => 'cfxk_private']]]], $refusal)];
+        }
+        $logged = '';
+        Log::listen(function (MessageLogged $event) use (&$logged) {
+            $logged .= $event->message.json_encode($event->context);
+        });
+
+        $this->actingAs($owner, 'web')->post("/pterodactyl/change-egg/{$service->id}");
+
+        $this->assertSame('cfxk_private', $this->panelCalls('PATCH', '#/startup$#')[0]['body']['environment']['LICENSE']);
+        $this->assertStringContainsString('LICENSE', $logged);
+        $this->assertStringNotContainsString('cfxk_private', $logged);
+    }
+
+    public static function startupAnswers(): array
+    {
+        return ['accepted' => [null], 'refused' => [422]];
+    }
+
+    // ------------------------------------------------------------------ egg chosen with an order
+
+    public function test_an_order_only_accepts_the_eggs_of_its_own_product(): void
+    {
+        $basic = $this->product(['5---------1', '6---------1']);
+        $premium = $this->product(['7---------2', '8---------2']);
+        $data = fn (Product $product, string $egg) => (new PterodactylData)->parameters(new ProductDataDTO($product, [], ['eggname' => $egg]));
+
+        $this->assertEquals(['7', '2'], [$data($premium, 'Egg 7')['eggId'], $data($premium, 'Egg 7')['nestId']]);
+        $this->assertSame(['error' => __('pterodactyl::panel.egg_not_allowed')], $data($basic, 'Egg 7'), 'an egg resolved for another product');
+
+        $this->assertSame(['error' => __('pterodactyl::panel.egg_not_allowed')], $data($premium, 'Egg 5'));
+        $this->assertEquals('5', $data($basic, 'Egg 5')['eggId'], 'a name refused for a product stays available for the others');
+    }
+
+    public function test_an_egg_is_available_again_after_a_panel_error(): void
+    {
+        $product = $this->product(['5---------1', '6---------1']);
+        $data = fn () => (new PterodactylData)->parameters(new ProductDataDTO($product, [], ['eggname' => 'Egg 6']));
+        $this->panelAnswers = ['GET nests/1/eggs/6' => self::panelErrors()['too many requests'][0]];
+
+        $this->assertArrayHasKey('error', $data());
+        $this->assertSame(['Egg 5' => 'Egg 5'], (new PterodactylData)->getEggs(['5---------1', '6---------1'], $this->panel()->id, $product->id));
+
+        $this->panelAnswers = [];
+        $this->travel(2)->minutes();
+        $this->assertEquals('6', $data()['eggId']);
+        $this->assertSame(['Egg 5', 'Egg 6'], array_keys((new PterodactylData)->getEggs(['5---------1', '6---------1'], $this->panel()->id, $product->id)));
+
+        $this->panelCalls = [];
+        $data();
+        $this->assertSame([], $this->panelCalls, 'a complete list is kept');
+    }
+
+    public function test_a_delivery_refuses_an_egg_that_is_not_sold_with_the_product(): void
+    {
+        $service = $this->pendingService(Customer::factory()->create());
+        \DB::table('pterodactyl_configs')->where('product_id', $service->product_id)->update(['eggs' => json_encode(['5---------1', '6---------1'])]);
+
+        $service->update(['data' => ['eggname' => 'Egg 7', 'eggId' => '7', 'nestId' => '2']]);
+        $this->assertFalse((new PterodactylServerType)->createAccount($service->fresh())->success);
+        $this->assertCount(0, $this->panelCalls('POST', '#^application/servers$#'));
+
+        $service->update(['data' => ['eggname' => 'Egg 6', 'eggId' => 6, 'nestId' => 1]]);
+        $this->assertTrue((new PterodactylServerType)->createAccount($service->fresh())->success);
+        $this->assertEquals(6, $this->panelCalls('POST', '#^application/servers$#')[0]['body']['egg']);
+    }
+
     // ------------------------------------------------------------------ service state
 
     public static function inactiveStatuses(): array
@@ -184,6 +265,235 @@ class SecurityTest extends TestCase
             $this->assertCount(1, array_unique($sent, SORT_REGULAR));
             $this->assertSame('Exp: '.$stored->expires_at->format('d/m/y'), $sent[0]['body']['description']);
         }
+    }
+
+    // ------------------------------------------------------------------ suspension and end of a service
+
+    public static function panelErrors(): array
+    {
+        return [
+            'too many requests' => [fn () => Http::response(['errors' => [['code' => 'ThrottleRequestsException', 'detail' => 'Too Many Attempts.']]], 429)],
+            'error page' => [fn () => Http::response('<html>Bad gateway</html>', 502)],
+            'page instead of the server' => [fn () => Http::response('<html>Maintenance</html>')],
+            'address without a panel' => [fn () => Http::response('<html>Not found</html>', 404)],
+            'no answer' => [fn () => throw new ConnectionException('Connection timed out')],
+        ];
+    }
+
+    #[DataProvider('panelErrors')]
+    public function test_a_panel_error_is_not_announced_as_a_suspension_or_an_end(\Closure $answer): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create());
+        $this->panelAnswers = ["GET servers/external/{$service->id}" => $answer];
+
+        $this->assertFalse($service->suspend()->success);
+        $this->assertFalse($service->fresh()->expire()->success);
+
+        $this->assertSame('active', $service->fresh()->status);
+        $this->assertNoPanelWrite();
+
+        $this->panelAnswers = [];
+        $this->assertTrue($service->fresh()->suspend()->success);
+        $this->assertTrue($this->panelServers[$panelServer['id']]['suspended']);
+        $this->assertTrue($service->fresh()->expire()->success);
+        $this->assertArrayNotHasKey($panelServer['id'], $this->panelServers);
+    }
+
+    public function test_a_suspension_or_a_deletion_refused_by_the_panel_is_not_announced_as_done(): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create());
+        foreach (['too many requests', 'error page', 'page instead of the server', 'no answer'] as $error) {
+            $answer = self::panelErrors()[$error][0];
+            $this->panelAnswers = ["POST servers/{$panelServer['id']}/suspend" => $answer, "DELETE servers/{$panelServer['id']}" => $answer];
+
+            $this->assertFalse($service->fresh()->suspend()->success, $error);
+            $this->assertFalse($service->fresh()->expire()->success, $error);
+            $this->assertSame('active', $service->fresh()->status, $error);
+        }
+    }
+
+    public function test_a_server_deleted_on_the_panel_does_not_block_the_suspension_or_the_end_of_its_service(): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create());
+        $service->update(['data' => ['server_id' => $panelServer['id']]]);
+        $this->panelServers = [];
+
+        $this->assertTrue($service->suspend()->success);
+        Event::fake([ServiceDeliveryFailed::class]);
+        $this->assertFalse($service->fresh()->unsuspend()->success);
+        Event::assertDispatched(ServiceDeliveryFailed::class);
+        $this->assertSame('suspended', $service->fresh()->status);
+        $this->assertTrue($service->fresh()->expire()->success);
+        $this->assertSame('expired', $service->fresh()->status);
+    }
+
+    public function test_a_server_that_lost_its_external_id_is_still_suspended_and_ended(): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create(), ['5---------1'], ['external_id' => null]);
+        $service->update(['data' => ['server_id' => $panelServer['id']]]);
+
+        $this->assertTrue($service->suspend()->success);
+        $this->assertTrue($this->panelServers[$panelServer['id']]['suspended']);
+        $this->assertTrue($service->fresh()->unsuspend()->success);
+        $this->assertFalse($this->panelServers[$panelServer['id']]['suspended']);
+        $this->assertTrue($service->fresh()->expire()->success);
+
+        $this->assertArrayNotHasKey($panelServer['id'], $this->panelServers);
+        $this->assertSame('expired', $service->fresh()->status);
+    }
+
+    public static function doubtfulServers(): array
+    {
+        return [
+            'external ID of another service' => [['external_id' => '999999'], true, null],
+            'other owner' => [['external_id' => null], true, self::OTHER_EMAIL],
+            'ID of the server never recorded' => [['external_id' => null], false, null],
+        ];
+    }
+
+    #[DataProvider('doubtfulServers')]
+    public function test_a_server_that_may_not_be_the_one_of_the_service_is_left_and_not_announced_as_ended(array $server, bool $recorded, ?string $owner): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create(), ['5---------1'], $server);
+        if ($recorded) {
+            $service->update(['data' => ['server_id' => $panelServer['id']]]);
+        }
+        if ($owner !== null) {
+            $this->panelServers[$panelServer['id']]['user'] = $this->addPanelUser($owner)['id'];
+        }
+
+        $this->assertFalse($service->fresh()->suspend()->success);
+        $this->assertFalse($service->fresh()->expire()->success);
+
+        $this->assertSame('active', $service->fresh()->status);
+        $this->assertStringContainsString('external ID', $service->fresh()->delivery_errors);
+        $this->assertNoPanelWrite();
+    }
+
+    #[DataProvider('panelErrors')]
+    public function test_a_panel_error_on_the_recorded_server_is_not_taken_for_a_deleted_server(\Closure $answer): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create(), ['5---------1'], ['external_id' => null]);
+        $service->update(['data' => ['server_id' => $panelServer['id']]]);
+        $this->panelAnswers = ["GET servers/{$panelServer['id']}" => $answer];
+
+        $this->assertFalse($service->fresh()->suspend()->success);
+        $this->assertFalse($service->fresh()->expire()->success);
+        $this->assertSame('active', $service->fresh()->status);
+    }
+
+    public function test_a_service_that_was_never_delivered_can_be_ended(): void
+    {
+        $service = $this->pendingService(Customer::factory()->create());
+
+        $this->assertTrue($service->expire()->success);
+        $this->assertSame('expired', $service->fresh()->status);
+    }
+
+    public static function changedAccounts(): array
+    {
+        return [
+            'server recorded at the delivery' => [true, null],
+            'account linked to the customer' => [false, 'CLIENTXCMS-'],
+        ];
+    }
+
+    #[DataProvider('changedAccounts')]
+    public function test_the_server_follows_its_service_after_the_customer_changed_the_email_of_the_panel_account(bool $recorded, ?string $prefix): void
+    {
+        $owner = Customer::factory()->create();
+        $account = $this->addPanelUser($owner->email, $prefix === null ? null : $prefix.str_pad($owner->id, 5));
+        [$service, $panelServer] = $this->makeService($owner);
+        if ($recorded) {
+            $service->update(['data' => ['server_id' => $panelServer['id']]]);
+        }
+        $this->panelUsers[$account['id']]['email'] = 'changed@example.org';
+
+        $this->assertTrue($service->suspend()->success);
+        $this->assertTrue($this->panelServers[$panelServer['id']]['suspended']);
+        $this->assertTrue($service->fresh()->unsuspend()->success);
+        $this->assertFalse($this->panelServers[$panelServer['id']]['suspended']);
+        $this->assertTrue($service->fresh()->expire()->success);
+
+        $this->assertArrayNotHasKey($panelServer['id'], $this->panelServers);
+        $this->assertCount(0, $this->panelCalls('POST', '#^application/users$#'), 'no second account is created');
+    }
+
+    public function test_the_server_of_somebody_else_with_the_same_external_id_is_left_alone(): void
+    {
+        $service = $this->pendingService(Customer::factory()->create());
+        $foreign = $this->addPanelServer($this->addPanelUser(self::OTHER_EMAIL, 'CLIENTXCMS-99999')['id'], ['external_id' => (string) $service->id]);
+
+        $this->assertFalse($service->suspend()->success);
+        $this->assertFalse($service->fresh()->expire()->success);
+
+        $this->assertNoPanelWrite();
+        $this->assertArrayHasKey($foreign['id'], $this->panelServers);
+    }
+
+    // ------------------------------------------------------------------ change of customer
+
+    public function test_a_server_moves_to_the_panel_account_of_its_new_customer(): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create(), ['5---------1'], ['description' => 'Exp: 01/01/26']);
+        $service->forceFill(['expires_at' => now()->addMonth()])->saveQuietly();
+        Notification::fake();
+        $new = Customer::factory()->create(['id' => 5000]); // no account of the fake panel has this ID yet
+        $account = $this->addPanelUser($new->email, 'CLIENTXCMS-'.str_pad($new->id, 5));
+        $this->makeService($new);
+        // an account of the panel whose own ID is the one of the customer in ClientXCMS
+        $this->panelUsers[$new->id] = ['id' => $new->id, 'email' => 'stranger@example.org', 'external_id' => null] + $account;
+
+        $result = (new PterodactylServerType)->changeCustomer($service->fresh(), $new);
+
+        $this->assertTrue($result->success, $result->message);
+        $details = $this->panelCalls('PATCH', "#^application/servers/{$panelServer['id']}/details$#");
+        $this->assertCount(1, $details);
+        $this->assertSame($account['id'], $details[0]['body']['user']);
+        $this->assertSame((string) $service->id, $details[0]['body']['external_id']);
+        Notification::assertNothingSent();
+    }
+
+    public function test_a_new_customer_without_a_panel_account_receives_one_with_its_access(): void
+    {
+        [$service, $panelServer] = $this->makeService(Customer::factory()->create());
+        Notification::fake();
+        $new = Customer::factory()->create();
+
+        $this->assertTrue((new PterodactylServerType)->changeCustomer($service, $new)->success);
+
+        $this->assertSame($this->panelUserByEmail($new->email)['id'], $this->panelServers[$panelServer['id']]['user']);
+        Notification::assertSentTo($new, PterodactylMail::class);
+    }
+
+    // ------------------------------------------------------------------ connection to the panel
+
+    public function test_only_a_full_administrator_accepts_an_unencrypted_connection(): void
+    {
+        if (! method_exists(app('extension'), 'addReservedMetadataKeys')) {
+            $this->markTestSkipped('This version of ClientXCMS has no reserved metadata keys.');
+        }
+        $this->assertTrue(\App\Models\Metadata::isReserved('accept_unencrypted_connection', Server::class));
+        $this->assertFalse(\App\Models\Metadata::isReserved('note', Server::class));
+    }
+
+    // ------------------------------------------------------------------ mail with the access to the panel
+
+    public function test_the_mail_gives_the_password_and_its_archived_copy_hides_it(): void
+    {
+        if (! defined(EmailTemplate::class.'::ARCHIVED_COPY')) {
+            $this->markTestSkipped('This version of ClientXCMS does not mask the passwords in the archive of the mails.');
+        }
+        config(['mail.default' => 'array']);
+        EmailTemplate::where('name', 'pterodactyl')->delete();
+        EmailTemplate::create(['name' => 'pterodactyl', 'locale' => 'en_GB', 'subject' => 'Server', 'content' => 'Access to {{ ip }} : {{ password }}', 'button_text' => 'Login']);
+        $account = new PterodactylAccountDTO((object) $this->addPanelUser('player@example.org'), true, 'Panel-Passw0rd');
+        Customer::factory()->create()->notifyNow(new PterodactylMail('203.0.113.10:25565', $account, 'https://'.self::PANEL_HOST));
+
+        $this->assertStringContainsString('Panel-Passw0rd', app('mailer')->getSymfonyTransport()->messages()->last()->toString());
+        $archived = EmailMessage::latest('id')->first()->content;
+        $this->assertStringContainsString('Access to 203.0.113.10:25565', $archived);
+        $this->assertStringNotContainsString('Panel-Passw0rd', $archived);
     }
 
     // ------------------------------------------------------------------ client API
@@ -502,6 +812,7 @@ class SecurityTest extends TestCase
         $this->assertSame($account['id'], $details[0]['body']['user']);
         $this->assertSame((string) $service->id, $details[0]['body']['external_id']);
         $this->assertSame('CLIENTXCMS-'.str_pad($customer->id, 5), $this->panelUsers[$account['id']]['external_id']);
+        $this->assertSame($panelServer['id'], $service->fresh()->data['server_id']);
         $this->assertCount(0, $this->panelCalls('POST', '#^application/users$#'));
     }
 
@@ -747,10 +1058,21 @@ class SecurityTest extends TestCase
 
             return $this->notFound();
         }
-        if (preg_match('#^servers/(\d+)(?:/(build|details|startup|reinstall))?$#', $path, $m) && isset($this->panelServers[$m[1]])) {
+        if (preg_match('#^servers/(\d+)(?:/(build|details|startup|reinstall|suspend|unsuspend))?$#', $path, $m) && isset($this->panelServers[$m[1]])) {
             $id = (int) $m[1];
+            if ($method === 'DELETE') {
+                unset($this->panelServers[$id]);
+
+                return Http::response('', 204);
+            }
+            if (in_array($m[2] ?? null, ['suspend', 'unsuspend'], true)) {
+                $this->panelServers[$id]['suspended'] = $m[2] === 'suspend';
+            }
             if ($method === 'POST') {
                 return Http::response('', 204);
+            }
+            if ($method === 'PATCH' && ($m[2] ?? null) === 'details') {
+                $this->panelServers[$id] = array_merge($this->panelServers[$id], array_intersect_key($body, ['name' => 1, 'user' => 1, 'description' => 1]));
             }
             if ($method === 'PATCH' && ($m[2] ?? null) === 'startup') {
                 $this->panelServers[$id]['egg'] = $body['egg'] ?? $this->panelServers[$id]['egg'];

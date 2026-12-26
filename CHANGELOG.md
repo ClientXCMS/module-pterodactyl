@@ -4,6 +4,23 @@ Toutes les modifications notables du module Pterodactyl sont consignées ici.
 
 Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) et le projet adhère au [versionnage sémantique](https://semver.org/lang/fr/).
 
+## [Non publié]
+
+### Modifié
+
+- La métadonnée de serveur `accept_unencrypted_connection` est réservée aux administrateurs complets dans l'éditeur, avec une version de ClientXCMS qui gère les clés réservées.
+- Avec une version de ClientXCMS qui masque les mots de passe dans l'historique des courriels, la copie archivée du courriel de livraison ne contient plus celui du panel.
+
+### Corrigé
+
+- Un service transféré à un autre client donne son serveur au compte de ce client sur le panel. Si ce compte est créé pour l'occasion, le client reçoit ses accès par courriel.
+- L'egg choisi à la commande est cherché parmi ceux du produit, puis vérifié à la livraison. Une erreur passagère du panel ne rend plus un egg indisponible jusqu'au vidage du cache.
+- Le journal d'un changement d'egg liste les variables sans leur valeur.
+- Une suspension n'est annoncée réussie que si le panel l'a acceptée, ou si le serveur n'existe plus. Une erreur du panel donne un échec, et la tâche planifiée recommence.
+- La suspension, la réactivation et la fin d'un service agissent sur le serveur livré, même quand le client a changé l'adresse e-mail de son compte sur le panel.
+- Un service dont le serveur n'existe plus sur le panel peut arriver à son terme.
+- Un serveur qui a perdu son identifiant externe sur le panel est retrouvé par le numéro enregistré à la livraison ou à l'importation, si son propriétaire est bien le client. En cas de doute (autre propriétaire, autre identifiant externe, numéro inconnu), la suspension et la fin du service échouent avec la raison au lieu d'être annoncées réussies.
+
 ## [1.4.2] - 2026-12-25
 
 ### Ajouté

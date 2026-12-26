@@ -9,6 +9,7 @@
 
 namespace App\Modules\Pterodactyl;
 
+use App\Models\Provisioning\Server;
 use Illuminate\Cache\RateLimiting\Limit;
 use RateLimiter;
 
@@ -31,6 +32,10 @@ class PterodactylServiceProvider extends \App\Extensions\BaseModuleServiceProvid
         $this->loadMigrations();
         $this->registerProductTypes();
         \Route::middleware('web')->group(module_path('pterodactyl', 'routes/web.php'));
+        // It sends the keys of the panel without encryption: a core that can do it lets only full administrators set it.
+        if (method_exists(app('extension'), 'addReservedMetadataKeys')) {
+            app('extension')->addReservedMetadataKeys(Server::class, [Http::UNENCRYPTED_CONNECTION_KEY]);
+        }
     }
 
     public function productsTypes(): array

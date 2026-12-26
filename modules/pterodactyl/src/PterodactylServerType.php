@@ -14,6 +14,7 @@ use App\Contracts\Provisioning\ImportServiceInterface;
 use App\Contracts\Provisioning\ServerTypeInterface;
 use App\DTO\Provisioning\ServiceStateChangeDTO;
 use App\Events\GameHostingChangedEvent;
+use App\Exceptions\ExternalApiException;
 use App\Exceptions\ProductConfigNotFoundException;
 use App\Exceptions\ServiceDeliveryException;
 use App\Models\Account\Customer;
@@ -28,6 +29,7 @@ use App\Modules\Pterodactyl\Models\PterodactylConfig;
 use App\Modules\Wisp\Models\WispConfig;
 use App\Modules\Wisp\WispMail;
 use GuzzleHttp\Psr7\Response as ResponseGuzzle;
+use Illuminate\Notifications\Notification;
 
 class PterodactylServerType extends AbstractServerType implements ServerTypeInterface
 {
@@ -47,13 +49,16 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
             return new ServiceStateChangeDTO($service, true, 'No server found for service ' . $service->id);
         }
         try {
-            $server = PterodactylServerDTO::getServerFromExternalId($service);
+            $server = PterodactylServerDTO::findDelivered($service);
+            if ($server === null) {
+                return new ServiceStateChangeDTO($service, true, 'the server already deleted');
+            }
+            $serverResult = $server->suspend($service);
         } catch (\Exception $e) {
-            return new ServiceStateChangeDTO($service, true, 'the server already deleted');
+            // The server may still be running: the cron tries again.
+            return new ServiceStateChangeDTO($service, false, 'Error while suspending server : ' . $e->getMessage());
         }
-        $server = PterodactylServerDTO::getServerFromExternalId($service);
-        $serverResult = $server->suspend($service);
-        if ($serverResult->successful()) {
+        if ($serverResult->isAccepted()) {
             return new ServiceStateChangeDTO($service, true, 'Server suspended');
         }
 
@@ -136,9 +141,13 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
         if ($service->server == null) {
             return new ServiceStateChangeDTO($service, true, 'No server found for service ' . $service->id);
         }
-        $server = PterodactylServerDTO::getServerFromExternalId($service);
+        $server = PterodactylServerDTO::findDelivered($service);
+        if ($server === null) {
+            // An exception, not a refusal: the core tells the staff about it, also after the payment of a late renewal.
+            throw new ExternalApiException('The server no longer exists on the panel');
+        }
         $serverResult = $server->unsuspend($service);
-        if ($serverResult->successful()) {
+        if ($serverResult->isAccepted()) {
             return new ServiceStateChangeDTO($service, true, 'Server unsuspended');
         }
 
@@ -156,10 +165,10 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
         if ($service->server == null) {
             return new ServiceStateChangeDTO($service, true, 'No server found for service ' . $service->id);
         }
-        $server = PterodactylServerDTO::getServerFromExternalId($service);
-        $serverResult = $server->delete($service);
-        if ($serverResult->successful()) {
-            if (array_key_exists('domain_subdomain', $service->data) && app('extension')->extensionIsEnabled('cloudflaresubdomains')) {
+        $server = PterodactylServerDTO::findDelivered($service);
+        $serverResult = $server?->delete($service);
+        if ($serverResult === null || $serverResult->isAccepted() || $serverResult->isMissingOnPanel()) {
+            if (isset($service->data['domain_subdomain']) && app('extension')->extensionIsEnabled('cloudflaresubdomains')) {
                 event(new GameHostingChangedEvent($service, 'expired', $service->data['domain_subdomain']));
             }
             return new ServiceStateChangeDTO($service, true, 'Server terminated');
@@ -214,6 +223,9 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
         } else {
             $nestId = $data['nestId'] ?? '';
             $eggId = $data['eggId'] ?? '';
+            if (! in_array($eggId . PterodactylConfig::DELIMITER . $nestId, $eggs, true)) {
+                return new ServiceStateChangeDTO($service, false, __('pterodactyl::panel.egg_not_allowed'));
+            }
         }
         [$environment, $docker, $startup] = $this->getEnvFromNest($eggId, $nestId, $server, $service);
         $dto = new PterodactylConfigDTO($service, $user, $userAccount->id, $eggId, $nestId, $docker, $startup, $environment);
@@ -255,9 +267,18 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
         if ($service->server == null) {
             return new ServiceStateChangeDTO($service, true, 'No server found for service ' . $service->id);
         }
-        $server = PterodactylServerDTO::getServerFromExternalId($service);
-        $serverResult = $server->changeOwner($service, $customer);
+        $server = PterodactylServerDTO::findDelivered($service);
+        if ($server === null) {
+            return new ServiceStateChangeDTO($service, false, 'The server no longer exists on the panel');
+        }
+        $userAccount = PterodactylAccountDTO::getUserAccount($customer, $service->server, $service);
+        $serverResult = $server->giveTo($service, $userAccount);
         if ($serverResult->successful(true)) {
+            if ($userAccount->password !== null) {
+                // The account was created, or received a new password, for this server.
+                $customer->notify($this->accountMail($service, $server, $userAccount));
+            }
+
             return new ServiceStateChangeDTO($service, true, 'Server owner changed');
         }
 
@@ -331,14 +352,14 @@ class PterodactylServerType extends AbstractServerType implements ServerTypeInte
 
     protected function sendEmail(Service $service, PterodactylServerDTO $server, PterodactylAccountDTO $userAccount): void
     {
-        if ($service->type == 'wisp') {
-            if (class_exists(WispMail::class)) {
-                $service->customer->notify(new WispMail($server->getAddresses(), $userAccount, $server->getServerUrl($service->server)));
+        $service->customer->notify($this->accountMail($service, $server, $userAccount));
+    }
 
-                return;
-            }
-        }
-        $service->customer->notify(new PterodactylMail($server->getAddresses(), $userAccount, $server->getServerUrl($service->server)));
+    private function accountMail(Service $service, PterodactylServerDTO $server, PterodactylAccountDTO $userAccount): Notification
+    {
+        $mail = $service->type == 'wisp' && class_exists(WispMail::class) ? WispMail::class : PterodactylMail::class;
+
+        return new $mail($server->getAddresses(), $userAccount, $server->getServerUrl($service->server));
     }
 
     protected static function getConfigClass(Product $product): string
